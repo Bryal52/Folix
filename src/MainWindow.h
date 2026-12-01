@@ -50,6 +50,7 @@ private:
     void archiveSelected();
     void extractSelected(bool toOtherPanel);
     void showSettings();
+    void openSpaceAnalyzer();
     void buildDiskMenu(QMenu* menu);
     void ejectDrive();
     void startLocalServer();

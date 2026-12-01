@@ -6,6 +6,7 @@
 #include "ConnectionDialog.h"
 #include "Devices.h"
 #include "Dialogs.h"
+#include "SpaceAnalyzer.h"
 #include "Donate.h"
 #include "FilePanel.h"
 #include "FullDiskAccess.h"
@@ -23,6 +24,9 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QPainter>
+#include <QPointer>
+#include <QToolButton>
 #include <QDialogButtonBox>
 #include <QCloseEvent>
 #include <QCoreApplication>
@@ -61,6 +65,30 @@ struct ArchiveSession {
 
 namespace {
 
+// Pie chart for the "Анализ места" button.
+QIcon spaceIcon()
+{
+    QIcon icon;
+    for (int px : {16, 32, 48}) {
+        QPixmap pm(px, px);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.scale(px / 16.0, px / 16.0);
+        const QRectF circle(1.5, 1.5, 13, 13);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(10, 132, 255));
+        p.drawPie(circle, 90 * 16, -250 * 16);
+        p.setBrush(QColor(255, 159, 10));
+        p.drawPie(circle, 90 * 16, 75 * 16);
+        p.setBrush(QColor(52, 199, 89));
+        p.drawPie(circle, 165 * 16, 35 * 16);
+        p.end();
+        icon.addPixmap(pm);
+    }
+    return icon;
+}
+
 QString macKey(QStandardPaths::StandardLocation loc)
 {
     return QStringLiteral("mac:") + QStandardPaths::writableLocation(loc);
@@ -97,7 +125,16 @@ MainWindow::MainWindow()
 
     m_left = new FilePanel;
     m_right = new FilePanel;
-    m_left->addToolWidget(new DonateButton);   // in the middle of the window, between the panels
+    // In the middle of the window, between the panels: disk space analysis and the donate cup.
+    auto* space = new QToolButton;
+    space->setAutoRaise(true);
+    space->setFocusPolicy(Qt::NoFocus);
+    space->setIcon(spaceIcon());
+    space->setIconSize(QSize(18, 18));
+    space->setToolTip(QStringLiteral("Анализ места — что занимает диск"));
+    connect(space, &QToolButton::clicked, this, &MainWindow::openSpaceAnalyzer);
+    m_left->addToolWidget(space);
+    m_left->addToolWidget(new DonateButton);
     m_active = m_left;
 
     auto* splitter = new QSplitter(Qt::Horizontal);
@@ -153,6 +190,9 @@ MainWindow::MainWindow()
             openExternal(m_pendingOpen);
         // Folder sizes of the Mac home folder: shown from the cache at once, rescanned in the background.
         SizeIndex::instance().ensure(Devices::instance().local(), QDir::homePath());
+        // Sizes of the whole disk from the last "Анализ места", if there was one.
+        SizeIndex::instance().restoreCached(Devices::instance().local(),
+                                            SpaceAnalyzer::scanRoot(Devices::instance().local(), QDir::homePath()));
     });
 
     // Start the adb server early so the phone shows up in the device list right away.
@@ -239,6 +279,8 @@ void MainWindow::buildMenus()
         }
     });
     viewMenu->addSeparator();
+    add(viewMenu, QStringLiteral("Анализ места…"), {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A)},
+        [this] { openSpaceAnalyzer(); });
     add(viewMenu, QStringLiteral("Поменять панели местами"), {QKeySequence(Qt::CTRL | Qt::Key_U)},
         [this] { swapPanels(); });
 
@@ -981,6 +1023,35 @@ void MainWindow::extractSelected(bool toOtherPanel)
                                      m_left->reload();
                                      m_right->reload();
                                  });
+}
+
+void MainWindow::openSpaceAnalyzer()
+{
+    FilePanel* panel = m_active;
+    BackendPtr b = panel->backend();
+    QString dir = panel->dir();
+    QString key = panel->key();
+    if (!b || b->kind() == DeviceKind::Archive || dir.isEmpty()) {
+        // Inside an archive (or nowhere yet): look at the computer instead.
+        b = Devices::instance().local();
+        dir = QDir::homePath();
+        key.clear();
+    }
+    const bool local = b->isLocal();
+    const QString backendId = b->id();
+    QPointer<FilePanel> target = panel;
+    SpaceAnalyzer::open(b, dir, [this, target, local, key, backendId](const QString& path) {
+        FilePanel* p = target ? target.data() : m_active;
+        if (local)
+            p->setLocation(QStringLiteral("mac:") + path, path);
+        else if (p->backend() && p->backend()->id() == backendId)
+            p->navigate(path);
+        else if (!key.isEmpty())
+            p->setLocation(key, path);
+        setActive(p);
+        raise();
+        activateWindow();
+    });
 }
 
 void MainWindow::showSettings()

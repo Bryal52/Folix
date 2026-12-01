@@ -209,6 +209,9 @@ bool LocalBackend::skipInScan(const QString& path) const
             h + QStringLiteral("/Library/Containers"), h + QStringLiteral("/Library/Group Containers"),
             h + QStringLiteral("/Library/Daemon Containers"), h + QStringLiteral("/Library/Mobile Documents"),
             h + QStringLiteral("/Library/CloudStorage"), h + QStringLiteral("/.Trash"),
+            // only met when the whole Mac is scanned from "/"
+            QStringLiteral("/Volumes"), QStringLiteral("/System/Volumes"), QStringLiteral("/dev"),
+            QStringLiteral("/net"), QStringLiteral("/home"),
         };
     }();
     for (const QString& s : skipped) {
@@ -242,7 +245,7 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
         attrlist al{};
         al.bitmapcount = ATTR_BIT_MAP_COUNT;
         al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE;
-        al.fileattr = ATTR_FILE_DATALENGTH;
+        al.fileattr = ATTR_FILE_ALLOCSIZE;   // space on disk: sparse files (VM disks) count as they really are
 
         for (;;) {
             QByteArray dir;
@@ -293,7 +296,7 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
                         }
                         if (!error && name) {
                             if (type == VREG) {
-                                if (returned.fileattr & ATTR_FILE_DATALENGTH) {
+                                if (returned.fileattr & ATTR_FILE_ALLOCSIZE) {
                                     off_t size;
                                     std::memcpy(&size, field, sizeof(size));
                                     sum += size;

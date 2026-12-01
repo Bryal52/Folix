@@ -250,6 +250,28 @@ bool SizeIndex::fresh(const Device& d)
     return d.scannedAt.isValid() && d.scannedAt.secsTo(QDateTime::currentDateTime()) < kTtlSecs;
 }
 
+void SizeIndex::restoreCached(const BackendPtr& b, const QString& root)
+{
+    if (!b)
+        return;
+    const auto d = device(b, normalize(root));
+    if (d->diskTried || d->scanning)
+        return;
+    d->diskTried = true;
+    const QString key = d->key;
+    auto* watcher = new QFutureWatcher<Snapshot>(this);
+    connect(watcher, &QFutureWatcher<Snapshot>::finished, this, [this, watcher, d] {
+        const Snapshot s = watcher->result();
+        watcher->deleteLater();
+        if (s.ok && !d->scanning) {
+            d->sizes = s.sizes;
+            d->scannedAt = s.at;
+            emit changed(d->backendId);
+        }
+    });
+    watcher->setFuture(QtConcurrent::run(m_pool, [key] { return loadCache(key); }));
+}
+
 void SizeIndex::ensure(const BackendPtr& b, const QString& root, bool force)
 {
     if (!b)
@@ -310,8 +332,25 @@ void SizeIndex::startScan(const std::shared_ptr<Device>& d)
             d->sizes = r.sizes;
             d->scannedAt = QDateTime::currentDateTime();
             save(d);
-            if (d->backend->isLocal())
+            // The whole disk is too busy to follow change by change; its parts (home, programs) are.
+            if (d->backend->isLocal() && d->root != QLatin1String("/"))
                 watch(d);
+            // A big scan also brings fresh sizes for the smaller indexes inside it.
+            for (const auto& inner : std::as_const(m_devices)) {
+                if (inner == d || inner->backendId != d->backendId || inner->scanning || !isUnder(inner->root, d->root))
+                    continue;
+                SizeMap part;
+                for (auto it = r.sizes.cbegin(); it != r.sizes.cend(); ++it) {
+                    if (within(it.key(), inner->root))
+                        part.insert(it.key(), it.value());
+                }
+                if (part.isEmpty())
+                    continue;
+                inner->sizes = part;
+                inner->scannedAt = d->scannedAt;
+                inner->sessionScanned = true;
+                save(inner);
+            }
         } else {
             d->error = r.error;
             if (!r.error.isEmpty() && r.error != Cancelled().message())

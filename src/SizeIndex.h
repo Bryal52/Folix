@@ -21,6 +21,8 @@ public:
     // Devices: cached data is reused for a day. Mac roots: cached data is shown at once and
     // rescanned once per session, then kept current through file system events.
     void ensure(const BackendPtr& b, const QString& root = {}, bool force = false);
+    // Shows sizes saved by an earlier session for this root, without scanning (e.g. the whole Mac).
+    void restoreCached(const BackendPtr& b, const QString& root);
     // Re-reads `dir` after a change; `changed` folders inside it are scanned again.
     void refresh(const BackendPtr& b, const QString& dir, const QStringList& changed = {});
     // Moves known sizes along with a renamed or moved folder.
