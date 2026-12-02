@@ -6,6 +6,7 @@
 #include "Tools.h"
 
 #include <QDir>
+#include <QFileIconProvider>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -27,6 +28,61 @@ enum Column { NameCol, SizeCol, ShareCol };
 constexpr int kPathRole = Qt::UserRole;
 constexpr int kDirRole = Qt::UserRole + 1;
 constexpr int kShareRole = Qt::UserRole + 2;   // 0..1 of the folder shown
+constexpr int kAppRole = Qt::UserRole + 3;     // a program in the "Приложения" view
+
+// "Приложения": not a real folder but every program on the Mac in one list.
+const QString& appsView()
+{
+    static const QString v = QStringLiteral("folix:apps");
+    return v;
+}
+
+bool hasAppsView(const BackendPtr& b, const QString& root)
+{
+#ifdef Q_OS_MACOS
+    return b->isLocal() && root == QLatin1String("/");
+#else
+    Q_UNUSED(b)
+    Q_UNUSED(root)
+    return false;
+#endif
+}
+
+// Every .app in the usual places, including folders like Utilities; not inside other apps.
+QStringList findApps()
+{
+    QStringList out;
+    std::function<void(const QString&, int)> walk = [&](const QString& dir, int depth) {
+        const auto infos = QDir(dir).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+        for (const QFileInfo& fi : infos) {
+            if (fi.fileName().endsWith(QLatin1String(".app")))
+                out << fi.absoluteFilePath();
+            else if (depth < 3)
+                walk(fi.absoluteFilePath(), depth + 1);
+        }
+    };
+    for (const QString& root : {QStringLiteral("/Applications"), QDir::homePath() + QStringLiteral("/Applications"),
+                                QStringLiteral("/System/Applications")}) {
+        if (QFileInfo(root).isDir())
+            walk(root, 0);
+    }
+    return out;
+}
+
+QIcon appIcon(const QString& path)
+{
+    static QHash<QString, QIcon> cache;
+    static QFileIconProvider provider;
+    auto it = cache.find(path);
+    if (it == cache.end())
+        it = cache.insert(path, provider.icon(QFileInfo(path)));
+    return *it;
+}
+
+struct Listing {
+    QList<Entry> entries;
+    QStringList apps;
+};
 
 const QColor kBar(10, 132, 255);
 
@@ -181,7 +237,9 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
     layout->addLayout(buttons);
 
     connect(m_up, &QPushButton::clicked, this, [this] {
-        if (m_dir != m_root)
+        if (m_dir == appsView())
+            showFolder(m_root);
+        else if (m_dir != m_root)
             showFolder(parentPath(m_dir));
     });
     connect(m_list, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem* item) {
@@ -189,11 +247,16 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
             showFolder(item->data(NameCol, kPathRole).toString());
     });
     connect(m_open, &QPushButton::clicked, this, [this] {
-        const QString path = selectedPath();
-        if (m_openInPanel)
+        const QTreeWidgetItem* item = m_list->currentItem();
+        // A program opens the folder it lies in; a folder opens itself.
+        const QString path = item && item->data(NameCol, kAppRole).toBool() ? parentPath(selectedPath()) : selectedPath();
+        if (m_openInPanel && path != appsView())
             m_openInPanel(path);
     });
-    connect(m_reveal, &QPushButton::clicked, this, [this] { Platform::reveal(selectedPath()); });
+    connect(m_reveal, &QPushButton::clicked, this, [this] {
+        const QString path = selectedPath();
+        Platform::reveal(path == appsView() ? QStringLiteral("/Applications") : path);
+    });
     connect(m_rescan, &QPushButton::clicked, this, [this] { start(true); });
 
     SizeIndex& index = SizeIndex::instance();
@@ -278,29 +341,39 @@ void SpaceAnalyzer::updateState()
 void SpaceAnalyzer::showFolder(const QString& dir)
 {
     m_dir = dir;
+    const bool apps = dir == appsView();
     m_up->setEnabled(dir != m_root);
-    m_path->setText(QDir::toNativeSeparators(dir));
+    m_path->setText(apps ? QStringLiteral("Приложения — все программы на Mac") : QDir::toNativeSeparators(dir));
+    const bool withApps = hasAppsView(m_backend, m_root) && (apps || dir == m_root);
     const quint64 gen = ++m_listGen;
     const BackendPtr b = m_backend;
-    auto* watcher = new QFutureWatcher<QList<Entry>>(this);
-    connect(watcher, &QFutureWatcher<QList<Entry>>::finished, this, [this, watcher, gen, dir] {
-        const QList<Entry> entries = watcher->result();
+    auto* watcher = new QFutureWatcher<Listing>(this);
+    connect(watcher, &QFutureWatcher<Listing>::finished, this, [this, watcher, gen, dir, apps] {
+        const Listing l = watcher->result();
         watcher->deleteLater();
-        if (gen == m_listGen)
-            fillList(dir, entries);
+        if (gen != m_listGen)
+            return;
+        if (apps)
+            fillApps(l.apps);
+        else
+            fillList(dir, l.entries, l.apps);
     });
-    watcher->setFuture(QtConcurrent::run([b, dir]() -> QList<Entry> {
+    watcher->setFuture(QtConcurrent::run([b, dir, apps, withApps]() -> Listing {
+        Listing l;
+        if (withApps)
+            l.apps = findApps();
+        if (apps)
+            return l;
         try {
-            QList<Entry> entries = b->list(dir);
-            groupSplitParts(entries);
-            return entries;
+            l.entries = b->list(dir);
+            groupSplitParts(l.entries);
         } catch (const FsError&) {
-            return {};
         }
+        return l;
     }));
 }
 
-void SpaceAnalyzer::fillList(const QString& dir, const QList<Entry>& entries)
+void SpaceAnalyzer::fillList(const QString& dir, const QList<Entry>& entries, const QStringList& apps)
 {
     const SizeIndex& index = SizeIndex::instance();
     const QString id = m_backend->id();
@@ -326,12 +399,73 @@ void SpaceAnalyzer::fillList(const QString& dir, const QList<Entry>& entries)
     std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.size > b.size; });
 
     m_list->clear();
+    auto sizeText = [scanning](qint64 size) {
+        return size >= 0 ? Tools::humanSize(size) : (scanning ? QStringLiteral("считаю…") : QStringLiteral("—"));
+    };
+
+    // "Приложения" on top: all programs together (they are counted in their own folders too).
+    if (!apps.isEmpty()) {
+        qint64 appsTotal = 0;
+        for (const QString& a : apps)
+            appsTotal += qMax<qint64>(0, index.size(id, a));
+        auto* item = new QTreeWidgetItem(m_list);
+        item->setText(NameCol, QStringLiteral("Приложения"));
+        item->setToolTip(NameCol, QStringLiteral("Все программы на Mac в одном списке: %1 шт.").arg(apps.size()));
+        item->setIcon(NameCol, placeIcon(QStringLiteral("apps")));
+        QFont f = item->font(NameCol);
+        f.setBold(true);
+        item->setFont(NameCol, f);
+        item->setData(NameCol, kPathRole, appsView());
+        item->setData(NameCol, kDirRole, true);
+        item->setText(SizeCol, sizeText(appsTotal > 0 ? appsTotal : -1));
+        item->setTextAlignment(SizeCol, Qt::AlignRight | Qt::AlignVCenter);
+        item->setData(ShareCol, kShareRole, appsTotal > 0 && total > 0 ? double(appsTotal) / double(total) : -1.0);
+    }
+
     for (const Row& r : std::as_const(rows)) {
         auto* item = new QTreeWidgetItem(m_list);
         item->setText(NameCol, r.e.name);
         item->setIcon(NameCol, fileIcon(classify(r.e).cat));
         item->setData(NameCol, kPathRole, joinPath(dir, r.e.name));
         item->setData(NameCol, kDirRole, r.e.isDir);
+        item->setText(SizeCol, sizeText(r.size));
+        item->setTextAlignment(SizeCol, Qt::AlignRight | Qt::AlignVCenter);
+        item->setData(ShareCol, kShareRole, r.size >= 0 && total > 0 ? double(r.size) / double(total) : -1.0);
+    }
+    if (m_list->topLevelItemCount() > 0)
+        m_list->setCurrentItem(m_list->topLevelItem(apps.isEmpty() ? 0 : qMin(1, m_list->topLevelItemCount() - 1)));
+}
+
+void SpaceAnalyzer::fillApps(const QStringList& apps)
+{
+    const SizeIndex& index = SizeIndex::instance();
+    const QString id = m_backend->id();
+    const bool scanning = index.scanning(id, m_root);
+
+    struct Row {
+        QString path;
+        qint64 size;
+    };
+    QList<Row> rows;
+    qint64 total = 0;
+    for (const QString& a : apps) {
+        const qint64 size = index.size(id, a);
+        rows.append({a, size});
+        total += qMax<qint64>(0, size);
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.size > b.size; });
+
+    m_list->clear();
+    for (const Row& r : std::as_const(rows)) {
+        auto* item = new QTreeWidgetItem(m_list);
+        QString name = QFileInfo(r.path).fileName();
+        name.chop(4);   // ".app"
+        item->setText(NameCol, name);
+        item->setToolTip(NameCol, QDir::toNativeSeparators(r.path));
+        item->setIcon(NameCol, appIcon(r.path));
+        item->setData(NameCol, kPathRole, r.path);
+        item->setData(NameCol, kDirRole, false);
+        item->setData(NameCol, kAppRole, true);
         item->setText(SizeCol, r.size >= 0 ? Tools::humanSize(r.size)
                                            : (scanning ? QStringLiteral("считаю…") : QStringLiteral("—")));
         item->setTextAlignment(SizeCol, Qt::AlignRight | Qt::AlignVCenter);
@@ -346,5 +480,7 @@ QString SpaceAnalyzer::selectedPath() const
     const QTreeWidgetItem* item = m_list->currentItem();
     if (!item)
         return m_dir;
-    return item->data(NameCol, kDirRole).toBool() ? item->data(NameCol, kPathRole).toString() : m_dir;
+    if (item->data(NameCol, kDirRole).toBool() || item->data(NameCol, kAppRole).toBool())
+        return item->data(NameCol, kPathRole).toString();
+    return m_dir;
 }

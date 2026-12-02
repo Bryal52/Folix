@@ -27,7 +27,8 @@ private:
     void start(bool force);
     void updateState();
     void showFolder(const QString& dir);
-    void fillList(const QString& dir, const QList<Entry>& entries);
+    void fillList(const QString& dir, const QList<Entry>& entries, const QStringList& apps);
+    void fillApps(const QStringList& apps);
     QString selectedPath() const;
 
     BackendPtr m_backend;
