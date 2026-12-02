@@ -5,7 +5,11 @@
 #include "SizeIndex.h"
 #include "Tools.h"
 
+#include <QAction>
+#include <QClipboard>
 #include <QDir>
+#include <QGuiApplication>
+#include <QMenu>
 #include <QFileIconProvider>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
@@ -213,13 +217,15 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
     m_reveal = new QPushButton(QStringLiteral("Показать в ") + Platform::fileManagerName(), this);
     m_reveal->setVisible(b->isLocal());
     m_rescan = new QPushButton(QStringLiteral("Пересканировать"), this);
-    for (QPushButton* btn : {m_up, m_open, m_reveal, m_rescan}) {
+    m_copy = new QPushButton(QStringLiteral("Копировать путь"), this);
+    for (QPushButton* btn : {m_up, m_open, m_reveal, m_rescan, m_copy}) {
         btn->setAutoDefault(false);
         btn->setMinimumWidth(btn->sizeHint().width() + 8);
     }
     auto* buttons = new QHBoxLayout;
     buttons->addWidget(m_rescan);
     buttons->addStretch();
+    buttons->addWidget(m_copy);
     buttons->addWidget(m_reveal);
     buttons->addWidget(m_open);
 
@@ -258,6 +264,27 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
         Platform::reveal(path == appsView() ? QStringLiteral("/Applications") : path);
     });
     connect(m_rescan, &QPushButton::clicked, this, [this] { start(true); });
+    connect(m_copy, &QPushButton::clicked, this, &SpaceAnalyzer::copyPath);
+
+    // ⌘C and the right-click menu on the list
+    auto* copyAction = new QAction(QStringLiteral("Копировать путь"), m_list);
+    copyAction->setShortcut(QKeySequence::Copy);
+    copyAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(copyAction, &QAction::triggered, this, &SpaceAnalyzer::copyPath);
+    m_list->addAction(copyAction);
+    m_list->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_list, &QWidget::customContextMenuRequested, this, [this, copyAction](const QPoint& pos) {
+        QTreeWidgetItem* item = m_list->itemAt(pos);
+        if (!item)
+            return;
+        m_list->setCurrentItem(item);
+        QMenu menu(this);
+        menu.addAction(copyAction);
+        if (m_reveal->isVisible())
+            menu.addAction(m_reveal->text(), m_reveal, &QPushButton::click);
+        menu.addAction(m_open->text(), m_open, &QPushButton::click);
+        menu.exec(m_list->viewport()->mapToGlobal(pos));
+    });
 
     SizeIndex& index = SizeIndex::instance();
     connect(&index, &SizeIndex::progress, this, [this](const QString& id) {
@@ -473,6 +500,19 @@ void SpaceAnalyzer::fillApps(const QStringList& apps)
     }
     if (!rows.isEmpty())
         m_list->setCurrentItem(m_list->topLevelItem(0));
+}
+
+// The path of the chosen row (a file too), or of the folder shown when nothing is chosen.
+void SpaceAnalyzer::copyPath()
+{
+    const QTreeWidgetItem* item = m_list->currentItem();
+    QString path = item ? item->data(NameCol, kPathRole).toString() : m_dir;
+    if (path == appsView())
+        path = QStringLiteral("/Applications");
+    if (path.isEmpty())
+        return;
+    QGuiApplication::clipboard()->setText(m_backend->isLocal() ? QDir::toNativeSeparators(path) : path);
+    m_status->setText(QStringLiteral("Путь скопирован: ") + path);
 }
 
 QString SpaceAnalyzer::selectedPath() const

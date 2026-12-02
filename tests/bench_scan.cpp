@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFile>
 #include <cstdio>
 
 int main(int argc, char** argv)
@@ -38,5 +39,14 @@ int main(int argc, char** argv)
     }
     std::printf("%s: %lld files, %lld folders, %.1f GB in %.2f s\n", qPrintable(root), (long long)files,
                 (long long)m.size(), m.value(root) / 1e9, t.elapsed() / 1000.0);
+    if (qEnvironmentVariableIsSet("FOLIX_DUMP")) {   // every folder and its size, for comparing scans
+        QFile f(qEnvironmentVariable("FOLIX_DUMP"));
+        if (f.open(QIODevice::WriteOnly)) {
+            QStringList keys = m.keys();
+            keys.sort();
+            for (const QString& k : keys)
+                f.write((k + QLatin1Char('\t') + QString::number(m.value(k)) + QLatin1Char('\n')).toUtf8());
+        }
+    }
     return 0;
 }

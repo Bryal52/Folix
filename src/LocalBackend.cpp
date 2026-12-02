@@ -7,6 +7,9 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QDataStream>
+#include <QSaveFile>
+#include <QStandardPaths>
 #include <QStorageInfo>
 #include <QUrl>
 
@@ -16,6 +19,7 @@
 #ifdef Q_OS_MACOS
 #include <fcntl.h>
 #include <sys/attr.h>
+#include <sys/sysctl.h>
 #include <sys/vnode.h>
 #include <unistd.h>
 #elif defined(Q_OS_WIN)
@@ -372,17 +376,21 @@ QString decodePath(const QByteArray& bytes)
     return QString::fromLatin1(bytes);
 }
 
-} // namespace
-
-SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* cancel, const ScanProgress& progress)
+// Walks the given folders with a few parallel readers. Returns each folder's own size (files
+// directly inside, on disk); adding them up is left to the caller.
+SizeMap walkOwn(const QStringList& roots, const std::atomic_bool* cancel, const ScanProgress& progress)
 {
     ScanContext c;
     c.cancel = cancel;
     c.progress = &progress;
-    for (const QString& s : skippedPrefixes())
+    for (const QString& s : LocalBackend::skippedPrefixes())
         c.skipped << QFile::encodeName(s);
-    const QByteArray rootBytes = QFile::encodeName(root);
-    c.queue.push_back(rootBytes);
+    QHash<QByteArray, QString> rootNames;   // the start folders keep exactly the names they were given
+    for (const QString& r : roots) {
+        const QByteArray bytes = QFile::encodeName(r);
+        rootNames.insert(bytes, r);
+        c.queue.push_back(bytes);
+    }
 
     // The disk and the kernel saturate at a handful of parallel readers; more threads only queue up
     // (measured on the whole Mac: 1 thread 56 s, 4-6 threads 19 s, 20 threads 24 s, 64 threads 27 s).
@@ -400,7 +408,7 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
             auto& out = decoded[size_t(index)];
             out.reserve(results[size_t(index)].size());
             for (const OwnSize& o : results[size_t(index)])
-                out.emplace_back(o.path == rootBytes ? root : decodePath(o.path), o.bytes);
+                out.emplace_back(rootNames.value(o.path, decodePath(o.path)), o.bytes);
             results[size_t(index)].clear();
         };
         for (;;) {
@@ -454,13 +462,131 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
     }
     if (progress)
         progress(c.files.load());
-    const qint64 decodeMs = phase.restart();
-    SizeMap totals = aggregateSizes(root, own);
     if (qEnvironmentVariableIsSet("FOLIX_SCAN_TIMING"))
-        std::fprintf(stderr, "walk %lld ms, decode %lld ms, aggregate %lld ms (%d threads)\n", walkMs, decodeMs,
-                     phase.elapsed(), workers);
-    return totals;
+        std::fprintf(stderr, "walk %lld ms, decode %lld ms (%d threads)\n", walkMs, phase.elapsed(), workers);
+    return own;
 }
+
+// ---------------------------------------------------------------------------------------------
+// The whole Mac. The system disk is sealed (signed, read-only) and changes only with a macOS
+// update; everything that changes lives on the Data disk, reached through the firmlinks listed in
+// /usr/share/firmlinks. So the sealed part is read once per macOS build and kept; later full scans
+// read only the Data disk.
+
+QStringList firmlinks()
+{
+    QStringList out;
+    QFile f(QStringLiteral("/usr/share/firmlinks"));
+    if (!f.open(QIODevice::ReadOnly))
+        return out;
+    for (const QByteArray& line : f.readAll().split('\n')) {
+        const QString path = QString::fromUtf8(line.split('\t').value(0)).trimmed();
+        if (path.startsWith(QLatin1Char('/')) && QFileInfo(path).isDir())
+            out << path;
+    }
+    return out;
+}
+
+bool withinAny(const QString& path, const QStringList& roots)
+{
+    for (const QString& r : roots) {
+        if (path == r || (path.startsWith(r) && path.size() > r.size() && path[r.size()] == QLatin1Char('/')))
+            return true;
+    }
+    return false;
+}
+
+QString macBuild()
+{
+    char buf[64] = {0};
+    size_t len = sizeof(buf);
+    if (sysctlbyname("kern.osversion", buf, &len, nullptr, 0) != 0)
+        return {};
+    return QString::fromLatin1(buf);
+}
+
+QString sealedCacheFile(const QString& build)
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/sealed");
+    QDir().mkpath(dir);
+    return dir + QLatin1Char('/') + build + QStringLiteral(".bin");
+}
+
+constexpr quint32 kSealedVersion = 1;
+
+SizeMap loadSealed(const QString& build)
+{
+    QFile f(sealedCacheFile(build));
+    if (build.isEmpty() || !f.open(QIODevice::ReadOnly))
+        return {};
+    const QByteArray data = qUncompress(f.readAll());
+    QDataStream in(data);
+    quint32 version = 0;
+    QString storedBuild;
+    SizeMap own;
+    in >> version >> storedBuild >> own;
+    if (in.status() != QDataStream::Ok || version != kSealedVersion || storedBuild != build || !own.contains(QStringLiteral("/")))
+        return {};
+    return own;
+}
+
+void saveSealed(const QString& build, const SizeMap& own)
+{
+    if (build.isEmpty() || own.isEmpty())
+        return;
+    const QString file = sealedCacheFile(build);
+    for (const QFileInfo& old : QDir(QFileInfo(file).absolutePath()).entryInfoList({QStringLiteral("*.bin")}, QDir::Files))
+        QFile::remove(old.absoluteFilePath());   // sizes of an older macOS
+    QByteArray data;
+    QDataStream out(&data, QIODevice::WriteOnly);
+    out << kSealedVersion << build << own;
+    QSaveFile f(file);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(qCompress(data, 6));
+        f.commit();
+    }
+}
+
+SizeMap scanWholeMac(const std::atomic_bool* cancel, const ScanProgress& progress)
+{
+    const QString root = QStringLiteral("/");
+    QStringList data;   // Data-disk folders, as firmlinks show them
+    for (const QString& f : firmlinks()) {
+        if (!withinAny(f, LocalBackend::skippedPrefixes()))
+            data << f;
+    }
+    const QString build = macBuild();
+    if (!data.isEmpty() && !qEnvironmentVariableIsSet("FOLIX_NO_SEALED")) {
+        const SizeMap sealed = loadSealed(build);
+        if (!sealed.isEmpty()) {
+            SizeMap own = walkOwn(data, cancel, progress);
+            for (auto it = sealed.cbegin(); it != sealed.cend(); ++it)
+                own.insert(it.key(), it.value());
+            return aggregateSizes(root, own);
+        }
+    }
+    // First scan for this macOS build: everything, and keep the sealed part for next time.
+    const SizeMap own = walkOwn({root}, cancel, progress);
+    if (!data.isEmpty()) {
+        SizeMap sealed;
+        for (auto it = own.cbegin(); it != own.cend(); ++it) {
+            if (!withinAny(it.key(), data))
+                sealed.insert(it.key(), it.value());
+        }
+        saveSealed(build, sealed);
+    }
+    return aggregateSizes(root, own);
+}
+
+} // namespace
+
+SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* cancel, const ScanProgress& progress)
+{
+    if (root == QLatin1String("/"))
+        return scanWholeMac(cancel, progress);
+    return aggregateSizes(root, walkOwn({root}, cancel, progress));
+}
+
 
 void LocalBackend::readFolder(const QString& dir, qint64* ownBytes, QStringList* subfolders)
 {

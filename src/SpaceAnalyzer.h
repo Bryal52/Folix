@@ -30,6 +30,7 @@ private:
     void fillList(const QString& dir, const QList<Entry>& entries, const QStringList& apps);
     void fillApps(const QStringList& apps);
     QString selectedPath() const;
+    void copyPath();
 
     BackendPtr m_backend;
     QString m_root;
@@ -48,4 +49,5 @@ private:
     QPushButton* m_open;
     QPushButton* m_reveal;
     QPushButton* m_rescan;
+    QPushButton* m_copy;
 };
