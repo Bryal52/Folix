@@ -14,6 +14,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 
 #ifdef Q_OS_MACOS
 #include <CoreServices/CoreServices.h>
@@ -266,7 +267,39 @@ CatchUpResult replayChanges(const BackendPtr& b, const QString& root, quint64 si
         }
     };
 
-    for (const auto& [depth, dir] : order) {
+    // Read every changed folder at once (a few parallel readers), then apply bottom-up in order.
+    struct Read {
+        bool ok = false;
+        qint64 own = 0;
+        QStringList subfolders;
+    };
+    std::vector<Read> reads(order.size());
+    {
+        std::atomic<size_t> next{0};
+        auto reader = [&] {
+            for (size_t i = next++; i < order.size(); i = next++) {
+                if (cancel && *cancel)
+                    return;
+                const QString& dir = order[i].second;
+                if (deep.contains(dir) || sizes.value(dir, -1) < 0 || !QFileInfo(dir).isDir())
+                    continue;
+                try {
+                    b->readFolder(dir, &reads[i].own, &reads[i].subfolders);
+                    reads[i].ok = true;
+                } catch (const FsError&) {
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        const int count = qBound(1, int(order.size()), 6);
+        for (int t = 0; t < count; ++t)
+            threads.emplace_back(reader);
+        for (std::thread& t : threads)
+            t.join();
+    }
+
+    for (size_t i = 0; i < order.size(); ++i) {
+        const QString& dir = order[i].second;
         if (cancel && *cancel)
             return r;
         const qint64 old = sizes.value(dir, -1);
@@ -280,9 +313,10 @@ CatchUpResult replayChanges(const BackendPtr& b, const QString& root, quint64 si
                 addScanned(sub);
                 total = sub.value(dir);
             } else {
-                qint64 own = 0;
-                QStringList subfolders;
-                b->readFolder(dir, &own, &subfolders);
+                if (!reads[i].ok)
+                    continue;   // unreadable now: keep what was known
+                const qint64 own = reads[i].own;
+                const QStringList& subfolders = reads[i].subfolders;
                 total = own;
                 QSet<QString> present;
                 for (const QString& name : std::as_const(subfolders)) {
@@ -448,7 +482,7 @@ bool SizeIndex::fresh(const Device& d)
     return d.scannedAt.isValid() && d.scannedAt.secsTo(QDateTime::currentDateTime()) < kTtlSecs;
 }
 
-void SizeIndex::restoreCached(const BackendPtr& b, const QString& root)
+void SizeIndex::restoreCached(const BackendPtr& b, const QString& root, int scanAfterMs)
 {
     if (!b)
         return;
@@ -458,7 +492,7 @@ void SizeIndex::restoreCached(const BackendPtr& b, const QString& root)
     d->diskTried = true;
     const QString key = d->key;
     auto* watcher = new QFutureWatcher<Snapshot>(this);
-    connect(watcher, &QFutureWatcher<Snapshot>::finished, this, [this, watcher, d] {
+    connect(watcher, &QFutureWatcher<Snapshot>::finished, this, [this, watcher, d, scanAfterMs] {
         const Snapshot s = watcher->result();
         watcher->deleteLater();
         if (s.ok && !d->scanning) {
@@ -469,6 +503,11 @@ void SizeIndex::restoreCached(const BackendPtr& b, const QString& root)
             emit finished(d->backendId);
             if (canCatchUp(*d))
                 catchUp(d);
+        } else if (!s.ok && scanAfterMs >= 0) {
+            QTimer::singleShot(scanAfterMs, this, [this, d] {
+                if (!d->scanning && d->sizes.isEmpty())
+                    startScan(d);
+            });
         }
     });
     watcher->setFuture(QtConcurrent::run(m_pool, [key] { return loadCache(key); }));

@@ -13,7 +13,29 @@ int main(int argc, char** argv)
     qint64 files = 0;
     QElapsedTimer t;
     t.start();
-    const SizeMap m = local.scanTree(root, nullptr, [&](qint64 n) { files = n; });
+    SizeMap m;
+    if (argc > 2 && QByteArray(argv[2]) == "--by-folder") {
+        // top-level folders one after another, as the analysis window shows them
+        qint64 own = 0;
+        QStringList subs;
+        local.readFolder(root, &own, &subs);
+        SizeMap all;
+        all.insert(root, own);
+        for (const QString& s : subs) {
+            const QString child = joinPath(root, s);
+            if (local.skipInScan(child))
+                continue;
+            qint64 n = 0;
+            const SizeMap part = local.scanTree(child, nullptr, [&](qint64 x) { n = x; });
+            files += n;
+            all.insert(part);
+            all[root] += part.value(child);
+            std::printf("  %-14s %8.2f s\n", qPrintable(s), t.elapsed() / 1000.0);
+        }
+        m = all;
+    } else {
+        m = local.scanTree(root, nullptr, [&](qint64 n) { files = n; });
+    }
     std::printf("%s: %lld files, %lld folders, %.1f GB in %.2f s\n", qPrintable(root), (long long)files,
                 (long long)m.size(), m.value(root) / 1e9, t.elapsed() / 1000.0);
     return 0;

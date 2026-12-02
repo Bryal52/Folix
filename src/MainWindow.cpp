@@ -190,9 +190,10 @@ MainWindow::MainWindow()
             openExternal(m_pendingOpen);
         // Folder sizes of the Mac home folder: shown from the cache at once, rescanned in the background.
         SizeIndex::instance().ensure(Devices::instance().local(), QDir::homePath());
-        // Sizes of the whole disk from the last "Анализ места", if there was one.
+        // Sizes of the whole disk: from the last scan plus what changed since; the very first time a
+        // quiet scan runs a little after start, so "Анализ места" opens with everything ready.
         SizeIndex::instance().restoreCached(Devices::instance().local(),
-                                            SpaceAnalyzer::scanRoot(Devices::instance().local(), QDir::homePath()));
+                                            SpaceAnalyzer::scanRoot(Devices::instance().local(), QDir::homePath()), 10000);
     });
 
     // Start the adb server early so the phone shows up in the device list right away.

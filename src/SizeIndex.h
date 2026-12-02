@@ -22,8 +22,9 @@ public:
     // rescanned once per session, then kept current through file system events.
     void ensure(const BackendPtr& b, const QString& root = {}, bool force = false);
     // Shows sizes saved by an earlier session for this root (e.g. the whole Mac) and, on the Mac,
-    // catches up with what changed since; never starts a full scan.
-    void restoreCached(const BackendPtr& b, const QString& root);
+    // catches up with what changed since. With nothing saved, `scanAfterMs` >= 0 starts a quiet
+    // full scan after that delay, so the data is ready before anyone asks for it.
+    void restoreCached(const BackendPtr& b, const QString& root, int scanAfterMs = -1);
     // Brings sizes up to date the cheapest way: on the Mac, only the folders the system recorded as
     // changed since the last scan are read again; otherwise (or when that record is gone) a full scan.
     void update(const BackendPtr& b, const QString& root);

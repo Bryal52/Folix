@@ -3,6 +3,7 @@
 #include "Platform.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -24,6 +25,7 @@
 #endif
 
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -263,11 +265,15 @@ struct OwnSize {
 };
 
 // Bytes on disk of the files directly in an open folder, and the names of its subfolders.
+// Mount points are left out: other disks (Xcode's simulator runtimes under /private/var/run, disk
+// images, devices) are not space on this one. The Data volume is reached through firmlinks, which
+// are not mount points, so it is still counted.
 qint64 readEntries(int fd, std::vector<char>& buf, qint64* files, std::vector<QByteArray>* subdirs)
 {
     attrlist al{};
     al.bitmapcount = ATTR_BIT_MAP_COUNT;
     al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE;
+    al.dirattr = ATTR_DIR_MOUNTSTATUS;
     al.fileattr = ATTR_FILE_ALLOCSIZE;   // space on disk: sparse files (VM disks) count as they really are
 
     qint64 sum = 0;
@@ -299,6 +305,11 @@ qint64 readEntries(int fd, std::vector<char>& buf, qint64* files, std::vector<QB
                 std::memcpy(&type, field, sizeof(type));
                 field += sizeof(fsobj_type_t);
             }
+            uint32_t mountStatus = 0;
+            if (returned.dirattr & ATTR_DIR_MOUNTSTATUS) {
+                std::memcpy(&mountStatus, field, sizeof(mountStatus));
+                field += sizeof(uint32_t);
+            }
             if (!error && name) {
                 if (type == VREG) {
                     if (returned.fileattr & ATTR_FILE_ALLOCSIZE) {
@@ -307,7 +318,7 @@ qint64 readEntries(int fd, std::vector<char>& buf, qint64* files, std::vector<QB
                         sum += size;
                     }
                     ++*files;
-                } else if (type == VDIR) {
+                } else if (type == VDIR && !(mountStatus & DIR_MNTSTATUS_MNTPOINT)) {
                     subdirs->emplace_back(name);
                 }
             }
@@ -373,10 +384,25 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
     const QByteArray rootBytes = QFile::encodeName(root);
     c.queue.push_back(rootBytes);
 
-    const int workers = qBound(4, int(std::thread::hardware_concurrency()) * 2, 24);
+    // The disk and the kernel saturate at a handful of parallel readers; more threads only queue up
+    // (measured on the whole Mac: 1 thread 56 s, 4-6 threads 19 s, 20 threads 24 s, 64 threads 27 s).
+    int workers = qBound(4, int(std::thread::hardware_concurrency()) / 2 + 1, 8);
+    if (const int forced = qEnvironmentVariableIntValue("FOLIX_SCAN_THREADS"); forced > 0)
+        workers = forced;   // for speed experiments
+    QElapsedTimer phase;
+    phase.start();
     std::vector<std::vector<OwnSize>> results(workers);
+    std::vector<std::vector<std::pair<QString, qint64>>> decoded(workers);
     auto work = [&](int index) {
         std::vector<char> buf(256 * 1024);
+        // Names become Qt strings here, in parallel, once this worker has nothing left to read.
+        auto finish = [&] {
+            auto& out = decoded[size_t(index)];
+            out.reserve(results[size_t(index)].size());
+            for (const OwnSize& o : results[size_t(index)])
+                out.emplace_back(o.path == rootBytes ? root : decodePath(o.path), o.bytes);
+            results[size_t(index)].clear();
+        };
         for (;;) {
             QByteArray path;
             {
@@ -387,6 +413,9 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
                 --c.idle;
                 if (c.cancelled() || c.queue.empty()) {
                     c.wake.notify_all();
+                    lock.unlock();
+                    if (!c.cancelled())
+                        finish();
                     return;
                 }
                 path = std::move(c.queue.back());
@@ -412,19 +441,25 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
         t.join();
     if (c.cancelled())
         throw Cancelled();
+    const qint64 walkMs = phase.restart();
 
     SizeMap own;
     size_t total = 0;
-    for (const auto& r : results)
-        total += r.size();
+    for (const auto& d : decoded)
+        total += d.size();
     own.reserve(qsizetype(total));
-    for (const auto& r : results) {
-        for (const OwnSize& o : r)
-            own[o.path == rootBytes ? root : decodePath(o.path)] += o.bytes;
+    for (const auto& d : decoded) {
+        for (const auto& [key, bytes] : d)
+            own[key] += bytes;
     }
     if (progress)
         progress(c.files.load());
-    return aggregateSizes(root, own);
+    const qint64 decodeMs = phase.restart();
+    SizeMap totals = aggregateSizes(root, own);
+    if (qEnvironmentVariableIsSet("FOLIX_SCAN_TIMING"))
+        std::fprintf(stderr, "walk %lld ms, decode %lld ms, aggregate %lld ms (%d threads)\n", walkMs, decodeMs,
+                     phase.elapsed(), workers);
+    return totals;
 }
 
 void LocalBackend::readFolder(const QString& dir, qint64* ownBytes, QStringList* subfolders)
