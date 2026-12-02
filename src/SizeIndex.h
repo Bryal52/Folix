@@ -21,8 +21,13 @@ public:
     // Devices: cached data is reused for a day. Mac roots: cached data is shown at once and
     // rescanned once per session, then kept current through file system events.
     void ensure(const BackendPtr& b, const QString& root = {}, bool force = false);
-    // Shows sizes saved by an earlier session for this root, without scanning (e.g. the whole Mac).
+    // Shows sizes saved by an earlier session for this root (e.g. the whole Mac) and, on the Mac,
+    // catches up with what changed since; never starts a full scan.
     void restoreCached(const BackendPtr& b, const QString& root);
+    // Brings sizes up to date the cheapest way: on the Mac, only the folders the system recorded as
+    // changed since the last scan are read again; otherwise (or when that record is gone) a full scan.
+    void update(const BackendPtr& b, const QString& root);
+    bool catchingUp(const QString& backendId, const QString& path) const;
     // Re-reads `dir` after a change; `changed` folders inside it are scanned again.
     void refresh(const BackendPtr& b, const QString& dir, const QStringList& changed = {});
     // Moves known sizes along with a renamed or moved folder.
@@ -44,6 +49,7 @@ public:
 signals:
     void changed(const QString& backendId);    // sizes changed
     void progress(const QString& backendId);   // scan progress only
+    void finished(const QString& backendId);   // a full scan or a catch-up has ended
 
 private:
     struct Job {
@@ -57,6 +63,8 @@ private:
     std::shared_ptr<Device> device(const BackendPtr& b, const QString& root);
     std::shared_ptr<Device> find(const QString& backendId, const QString& path) const;
     void startScan(const std::shared_ptr<Device>& d);
+    void catchUp(const std::shared_ptr<Device>& d);
+    static bool canCatchUp(const Device& d);
     void runNextRefresh(const std::shared_ptr<Device>& d);
     void save(const std::shared_ptr<Device>& d);
     void saveSoon(const std::shared_ptr<Device>& d);

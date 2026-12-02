@@ -26,6 +26,11 @@ public:
     qint64 freeSpace(const QString& path) override;
     SizeMap scanTree(const QString& root, const std::atomic_bool* cancel, const ScanProgress& progress) override;
     bool skipInScan(const QString& path) const override;
+    // Folders a scan of the whole Mac or the home folder never enters.
+    static QStringList skippedPrefixes();
+#ifdef Q_OS_MACOS
+    void readFolder(const QString& dir, qint64* ownBytes, QStringList* subfolders) override;
+#endif
 
     void moveToTrash(const QString& path);
 };

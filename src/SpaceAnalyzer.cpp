@@ -202,11 +202,14 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
             updateState();
     });
     connect(&index, &SizeIndex::changed, this, [this](const QString& id) {
+        if (id == m_backend->id())
+            updateState();
+    });
+    connect(&index, &SizeIndex::finished, this, [this](const QString& id) {
         if (id != m_backend->id())
             return;
         updateState();
-        if (!SizeIndex::instance().scanning(m_backend->id(), m_root))
-            showFolder(m_dir);
+        showFolder(m_dir);   // the whole list again, with the new sizes
     });
 
     // Title and disk usage
@@ -240,12 +243,11 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
 void SpaceAnalyzer::start(bool force)
 {
     SizeIndex& index = SizeIndex::instance();
-    const QDateTime at = index.scannedAt(m_backend->id(), m_root);
-    // A scan of this exact root from the last hour is good enough; anything else scans now.
-    const bool fresh = index.has(m_backend->id(), m_root) && at.isValid()
-        && at.secsTo(QDateTime::currentDateTime()) < 3600 && index.size(m_backend->id(), m_root) >= 0;
-    if (force || !fresh)
+    // Normally only what changed since the last scan is read again; "Пересканировать" does it all.
+    if (force)
         index.ensure(m_backend, m_root, true);
+    else
+        index.update(m_backend, m_root);
     updateState();
     showFolder(m_dir);
 }
@@ -258,7 +260,9 @@ void SpaceAnalyzer::updateState()
     m_scanBar->setVisible(scanning);
     m_rescan->setEnabled(!scanning);
     static const QLocale ru(QLocale::Russian);
-    if (scanning) {
+    if (scanning && index.catchingUp(id, m_root)) {
+        m_status->setText(QStringLiteral("Обновляю то, что изменилось с прошлого скана…"));
+    } else if (scanning) {
         m_status->setText(QStringLiteral("Сканирую… просмотрено %1 файлов").arg(ru.toString(index.scannedFiles(id, m_root))));
     } else if (!index.lastError(id, m_root).isEmpty()) {
         m_status->setText(QStringLiteral("⚠︎ ") + index.lastError(id, m_root));

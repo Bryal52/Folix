@@ -109,3 +109,13 @@ add_executable(tst_archive EXCLUDE_FROM_ALL tests/tst_archive.cpp
 target_include_directories(tst_archive PRIVATE src)
 target_compile_definitions(tst_archive PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
 target_link_libraries(tst_archive PRIVATE packix_ui Qt6::Network)
+
+# Scan speed check (not part of the app): cmake --build build --target bench_scan && build/bench_scan /
+add_executable(bench_scan EXCLUDE_FROM_ALL tests/bench_scan.cpp src/LocalBackend.cpp src/Backend.cpp src/Platform.cpp)
+target_include_directories(bench_scan PRIVATE src)
+target_link_libraries(bench_scan PRIVATE Qt6::Core)
+add_executable(tst_catchup EXCLUDE_FROM_ALL tests/tst_catchup.cpp src/SizeIndex.cpp src/SizeIndex.h src/SecureStore.cpp
+    src/LocalBackend.cpp src/Backend.cpp src/Platform.cpp src/Log.cpp)
+target_include_directories(tst_catchup PRIVATE src)
+target_compile_definitions(tst_catchup PRIVATE FOLIX_KEYCHAIN_SERVICE="FolixTest")
+target_link_libraries(tst_catchup PRIVATE Qt6::Core Qt6::Concurrent "-framework Security" "-framework CoreFoundation" "-framework CoreServices")

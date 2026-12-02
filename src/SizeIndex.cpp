@@ -12,6 +12,9 @@
 #include <QThreadPool>
 #include <QtConcurrent>
 
+#include <condition_variable>
+#include <mutex>
+
 #ifdef Q_OS_MACOS
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
@@ -19,7 +22,8 @@
 
 namespace {
 
-constexpr quint32 kFormatVersion = 2;
+constexpr quint32 kFormatVersion = 3;   // 3: + FSEvents id of the scan
+constexpr qsizetype kMaxCatchUpFolders = 50000;
 constexpr int kMaxFsRefreshes = 300;
 
 QString normalize(const QString& path)
@@ -59,6 +63,7 @@ QString cacheName(const QString& key)
 struct Snapshot {
     bool ok = false;
     QDateTime at;
+    quint64 eventId = 0;   // where the system's change journal stood when the sizes were taken
     SizeMap sizes;
 };
 
@@ -76,7 +81,7 @@ Snapshot loadCache(const QString& key)
     quint32 version = 0;
     QString storedKey;
     qint64 atMs = 0;
-    in >> version >> storedKey >> atMs >> s.sizes;
+    in >> version >> storedKey >> atMs >> s.eventId >> s.sizes;
     if (in.status() != QDataStream::Ok || version != kFormatVersion || storedKey != key)
         return s;
     s.at = QDateTime::fromMSecsSinceEpoch(atMs);
@@ -88,12 +93,12 @@ Snapshot loadCache(const QString& key)
     return s;
 }
 
-void writeCache(const QString& key, const QDateTime& at, const SizeMap& sizes)
+void writeCache(const QString& key, const QDateTime& at, quint64 eventId, const SizeMap& sizes)
 {
     QByteArray data;
     QDataStream out(&data, QIODevice::WriteOnly);
     out.setVersion(QDataStream::Qt_6_0);
-    out << kFormatVersion << key << at.toMSecsSinceEpoch() << sizes;
+    out << kFormatVersion << key << at.toMSecsSinceEpoch() << eventId << sizes;
     SecureStore::save(cacheName(key), qCompress(data, 6));
 }
 
@@ -123,6 +128,197 @@ struct RefreshResult {
     QStringList stale;       // old keys under vanished or rescanned children
 };
 
+struct CatchUpResult {
+    bool ok = false;
+    SizeMap sizes;
+    quint64 eventId = 0;
+};
+
+#ifdef Q_OS_MACOS
+// The Data volume is reached through firmlinks: "/System/Volumes/Data/Users/x" is "/Users/x".
+QString firmlinked(const QString& path)
+{
+    static const QString data = QStringLiteral("/System/Volumes/Data");
+    if (path == data)
+        return QStringLiteral("/");
+    if (path.startsWith(data + QLatin1Char('/')))
+        return path.mid(data.size());
+    return path;
+}
+
+quint64 currentEventId()
+{
+    return FSEventsGetCurrentEventId();
+}
+
+// Changes the system recorded under a root since an event id.
+struct History {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool done = false;
+    bool lost = false;        // the journal cannot tell everything: a full scan is needed
+    QSet<QString> dirs;       // folders whose own list changed
+    QSet<QString> deep;       // folders to read again with everything inside
+};
+
+void historyCallback(ConstFSEventStreamRef, void* info, size_t count, void* paths,
+                     const FSEventStreamEventFlags flags[], const FSEventStreamEventId[])
+{
+    auto* h = static_cast<History*>(info);
+    auto** list = static_cast<char**>(paths);
+    std::lock_guard<std::mutex> lock(h->mutex);
+    for (size_t i = 0; i < count; ++i) {
+        const FSEventStreamEventFlags f = flags[i];
+        if (f & kFSEventStreamEventFlagHistoryDone) {
+            h->done = true;
+            continue;
+        }
+        if (f & (kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
+                 | kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged)) {
+            h->lost = true;
+            continue;
+        }
+        const QString p = normalize(firmlinked(QFile::decodeName(list[i])));
+        if (f & kFSEventStreamEventFlagMustScanSubDirs)
+            h->deep.insert(p);
+        else
+            h->dirs.insert(p);
+    }
+    h->wake.notify_all();
+}
+
+// Replays the change journal on top of saved sizes: only changed folders are read again (new
+// subfolders are scanned whole), totals are corrected up to the root. Not ok = do a full scan.
+CatchUpResult replayChanges(const BackendPtr& b, const QString& root, quint64 since, SizeMap sizes,
+                            const std::shared_ptr<std::atomic_bool>& cancel)
+{
+    CatchUpResult r;
+    r.eventId = currentEventId();
+
+    History h;
+    CFStringRef cfRoot = root.toCFString();
+    CFArrayRef paths = CFArrayCreate(nullptr, reinterpret_cast<const void**>(&cfRoot), 1, &kCFTypeArrayCallBacks);
+    FSEventStreamContext context{0, &h, nullptr, nullptr, nullptr};
+    FSEventStreamRef stream = FSEventStreamCreate(nullptr, historyCallback, &context, paths, since, 0.0,
+                                                  kFSEventStreamCreateFlagNone);
+    CFRelease(paths);
+    CFRelease(cfRoot);
+    if (!stream)
+        return r;
+    dispatch_queue_t queue = dispatch_queue_create("folix.history", DISPATCH_QUEUE_SERIAL);
+    FSEventStreamSetDispatchQueue(stream, queue);
+    FSEventStreamStart(stream);
+    {
+        std::unique_lock<std::mutex> lock(h.mutex);
+        h.wake.wait_for(lock, std::chrono::seconds(20), [&] { return h.done || h.lost; });
+    }
+    FSEventStreamStop(stream);
+    FSEventStreamInvalidate(stream);
+    FSEventStreamRelease(stream);
+    dispatch_release(queue);
+
+    QSet<QString> dirs, deep;
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        if (!h.done || h.lost)
+            return r;
+        dirs = h.dirs;
+        deep = h.deep;
+    }
+    // Deepest first, so a parent is re-added after its changed children.
+    std::vector<std::pair<int, QString>> order;
+    for (const QString& p : dirs + deep) {
+        if (within(p, root) && !b->skipInScan(p))
+            order.emplace_back(p == QLatin1String("/") ? 0 : int(p.count(QLatin1Char('/'))), p);
+    }
+    if (qsizetype(order.size()) > kMaxCatchUpFolders)
+        return r;
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+
+    QHash<QString, QStringList> children;
+    for (auto it = sizes.cbegin(); it != sizes.cend(); ++it) {
+        if (it.key() != root)
+            children[parentPath(it.key())] << it.key();
+    }
+    auto removeBelow = [&](const QString& top, bool keepTop) {
+        QStringList stack{top};
+        while (!stack.isEmpty()) {
+            const QString k = stack.takeLast();
+            stack += children.take(k);
+            if (k != top || !keepTop)
+                sizes.remove(k);
+        }
+    };
+    auto addScanned = [&](const SizeMap& sub) {
+        for (auto it = sub.cbegin(); it != sub.cend(); ++it) {
+            sizes.insert(it.key(), it.value());
+            children[parentPath(it.key())] << it.key();
+        }
+    };
+    auto propagate = [&](const QString& dir, qint64 delta) {
+        if (delta == 0)
+            return;
+        for (QString p = dir; p != root && p != QLatin1String("/");) {
+            p = parentPath(p);
+            const auto it = sizes.find(p);
+            if (it != sizes.end())
+                *it += delta;
+        }
+    };
+
+    for (const auto& [depth, dir] : order) {
+        if (cancel && *cancel)
+            return r;
+        const qint64 old = sizes.value(dir, -1);
+        if (old < 0 || !QFileInfo(dir).isDir())
+            continue;   // new or removed: its parent's re-read takes care of it
+        qint64 total = 0;
+        try {
+            if (deep.contains(dir)) {
+                removeBelow(dir, true);
+                const SizeMap sub = b->scanTree(dir, cancel.get(), nullptr);
+                addScanned(sub);
+                total = sub.value(dir);
+            } else {
+                qint64 own = 0;
+                QStringList subfolders;
+                b->readFolder(dir, &own, &subfolders);
+                total = own;
+                QSet<QString> present;
+                for (const QString& name : std::as_const(subfolders)) {
+                    const QString child = joinPath(dir, name);
+                    if (b->skipInScan(child))
+                        continue;
+                    present.insert(child);
+                    const auto it = sizes.find(child);
+                    if (it != sizes.end()) {
+                        total += *it;
+                    } else {
+                        const SizeMap sub = b->scanTree(child, cancel.get(), nullptr);
+                        addScanned(sub);
+                        total += sub.value(child);
+                    }
+                }
+                for (const QString& c : children.value(dir)) {
+                    if (!present.contains(c))
+                        removeBelow(c, false);
+                }
+                children[dir] = present.values();
+            }
+        } catch (const Cancelled&) {
+            return r;
+        } catch (const FsError&) {
+            continue;   // unreadable now: keep what was known
+        }
+        sizes[dir] = total;
+        propagate(dir, total - old);
+    }
+    r.sizes = sizes;
+    r.ok = true;
+    return r;
+}
+#endif
+
 #ifdef Q_OS_MACOS
 void fsCallback(ConstFSEventStreamRef, void*, size_t count, void* paths, const FSEventStreamEventFlags*,
                 const FSEventStreamEventId*)
@@ -131,7 +327,7 @@ void fsCallback(ConstFSEventStreamRef, void*, size_t count, void* paths, const F
     QStringList dirs;
     dirs.reserve(qsizetype(count));
     for (size_t i = 0; i < count; ++i)
-        dirs << normalize(QFile::decodeName(list[i]));
+        dirs << normalize(firmlinked(QFile::decodeName(list[i])));
     // Runs on a private queue; hand the folders over to the GUI thread.
     QMetaObject::invokeMethod(&SizeIndex::instance(), [dirs] { SizeIndex::instance().onFsEvents(dirs); },
                               Qt::QueuedConnection);
@@ -153,6 +349,8 @@ struct SizeIndex::Device {
     bool sessionScanned = false;
     bool refreshing = false;
     bool saveQueued = false;
+    bool catchingUp = false;
+    quint64 eventId = 0;      // change-journal position of the data (macOS)
     QList<Job> pending;
     void* stream = nullptr;   // FSEventStreamRef on the Mac
     std::shared_ptr<std::atomic<qint64>> files = std::make_shared<std::atomic<qint64>>(0);
@@ -266,7 +464,11 @@ void SizeIndex::restoreCached(const BackendPtr& b, const QString& root)
         if (s.ok && !d->scanning) {
             d->sizes = s.sizes;
             d->scannedAt = s.at;
+            d->eventId = s.eventId;
             emit changed(d->backendId);
+            emit finished(d->backendId);
+            if (canCatchUp(*d))
+                catchUp(d);
         }
     });
     watcher->setFuture(QtConcurrent::run(m_pool, [key] { return loadCache(key); }));
@@ -294,10 +496,16 @@ void SizeIndex::ensure(const BackendPtr& b, const QString& root, bool force)
             if (s.ok) {
                 d->sizes = s.sizes;
                 d->scannedAt = s.at;
+                d->eventId = s.eventId;
                 emit changed(d->backendId);
+                emit finished(d->backendId);
             }
-            if (local ? !d->sessionScanned : !fresh(*d))
-                startScan(d);
+            if (local ? !d->sessionScanned : !fresh(*d)) {
+                if (canCatchUp(*d))
+                    catchUp(d);
+                else
+                    startScan(d);
+            }
         });
         watcher->setFuture(QtConcurrent::run(m_pool, [key] { return loadCache(key); }));
         return;
@@ -322,14 +530,20 @@ void SizeIndex::startScan(const std::shared_ptr<Device>& d)
     if (!m_progressTimer.isActive())
         m_progressTimer.start();
     emit changed(d->backendId);
+#ifdef Q_OS_MACOS
+    const quint64 eventId = b->isLocal() ? currentEventId() : 0;   // changes after this are replayed later
+#else
+    const quint64 eventId = 0;
+#endif
 
     auto* watcher = new QFutureWatcher<ScanResult>(this);
-    connect(watcher, &QFutureWatcher<ScanResult>::finished, this, [this, watcher, d] {
+    connect(watcher, &QFutureWatcher<ScanResult>::finished, this, [this, watcher, d, eventId] {
         const ScanResult r = watcher->result();
         watcher->deleteLater();
         d->scanning = false;
         if (r.ok) {
             d->sizes = r.sizes;
+            d->eventId = eventId;
             d->scannedAt = QDateTime::currentDateTime();
             save(d);
             // The whole disk is too busy to follow change by change; its parts (home, programs) are.
@@ -347,6 +561,7 @@ void SizeIndex::startScan(const std::shared_ptr<Device>& d)
                 if (part.isEmpty())
                     continue;
                 inner->sizes = part;
+                inner->eventId = eventId;
                 inner->scannedAt = d->scannedAt;
                 inner->sessionScanned = true;
                 save(inner);
@@ -357,6 +572,7 @@ void SizeIndex::startScan(const std::shared_ptr<Device>& d)
                 Log::warning(QStringLiteral("Размеры папок"), d->root + QStringLiteral(": ") + r.error);
         }
         emit changed(d->backendId);
+        emit finished(d->backendId);
     });
     watcher->setFuture(QtConcurrent::run(m_pool, [b, root, cancel, files] {
         ScanResult r;
@@ -372,6 +588,84 @@ void SizeIndex::startScan(const std::shared_ptr<Device>& d)
         }
         return r;
     }));
+}
+
+bool SizeIndex::canCatchUp(const Device& d)
+{
+#ifdef Q_OS_MACOS
+    return d.backend && d.backend->isLocal() && d.eventId != 0 && !d.sizes.isEmpty();
+#else
+    Q_UNUSED(d)
+    return false;
+#endif
+}
+
+void SizeIndex::catchUp(const std::shared_ptr<Device>& d)
+{
+#ifdef Q_OS_MACOS
+    if (d->scanning)
+        return;
+    d->scanning = true;
+    d->catchingUp = true;
+    d->error.clear();
+    d->pending.clear();
+    d->cancel = std::make_shared<std::atomic_bool>(false);
+    *d->files = 0;
+    emit changed(d->backendId);
+    const BackendPtr b = d->backend;
+    const QString root = d->root;
+    const quint64 since = d->eventId;
+    const SizeMap snapshot = d->sizes;
+    const auto cancel = d->cancel;
+
+    auto* watcher = new QFutureWatcher<CatchUpResult>(this);
+    connect(watcher, &QFutureWatcher<CatchUpResult>::finished, this, [this, watcher, d] {
+        const CatchUpResult r = watcher->result();
+        watcher->deleteLater();
+        d->scanning = false;
+        d->catchingUp = false;
+        if (!r.ok) {
+            if (!d->cancel->load())
+                startScan(d);   // the journal could not tell everything
+            return;
+        }
+        d->sizes = r.sizes;
+        d->eventId = r.eventId;
+        d->scannedAt = QDateTime::currentDateTime();
+        d->sessionScanned = true;
+        save(d);
+        if (d->root != QLatin1String("/"))
+            watch(d);
+        emit changed(d->backendId);
+        emit finished(d->backendId);
+    });
+    watcher->setFuture(QtConcurrent::run(m_pool, [b, root, since, snapshot, cancel] {
+        return replayChanges(b, root, since, snapshot, cancel);
+    }));
+#else
+    startScan(d);
+#endif
+}
+
+void SizeIndex::update(const BackendPtr& b, const QString& root)
+{
+    if (!b)
+        return;
+    const auto d = device(b, normalize(root.isEmpty() ? b->homePath() : root));
+    if (d->scanning)
+        return;
+    if (canCatchUp(*d))
+        catchUp(d);
+    else if (!d->diskTried)
+        ensure(b, root, false);   // saved sizes first, then catch-up or a scan
+    else
+        startScan(d);
+}
+
+bool SizeIndex::catchingUp(const QString& backendId, const QString& path) const
+{
+    const auto d = find(backendId, path);
+    return d && d->catchingUp;
 }
 
 void SizeIndex::refresh(const BackendPtr& b, const QString& dir, const QStringList& changedNames)
@@ -433,18 +727,14 @@ void SizeIndex::runNextRefresh(const std::shared_ptr<Device>& d)
         RefreshResult r;
         try {
             qint64 total = 0;
-            for (const Entry& e : job.backend->list(job.dir)) {
-                if (e.isLink)
-                    continue;
-                if (!e.isDir) {
-                    total += qMax<qint64>(0, e.size);
-                    continue;
-                }
-                const QString path = joinPath(job.dir, e.name);
+            QStringList subfolders;
+            job.backend->readFolder(job.dir, &total, &subfolders);
+            for (const QString& name : std::as_const(subfolders)) {
+                const QString path = joinPath(job.dir, name);
                 if (job.backend->skipInScan(path))
                     continue;
                 r.present.insert(path);
-                if (job.changed.contains(e.name) || !snapshot.contains(path)) {
+                if (job.changed.contains(name) || !snapshot.contains(path)) {
                     const SizeMap sub = job.backend->scanTree(path, cancel.get(), nullptr);
                     total += sub.value(path);
                     r.rescanned.insert(sub);
@@ -491,8 +781,9 @@ void SizeIndex::save(const std::shared_ptr<Device>& d)
 {
     const QString key = d->key;
     const QDateTime at = d->scannedAt;
+    const quint64 eventId = d->eventId;
     const SizeMap sizes = d->sizes;
-    m_pool->start([key, at, sizes] { writeCache(key, at, sizes); });
+    m_pool->start([key, at, eventId, sizes] { writeCache(key, at, eventId, sizes); });
 }
 
 void SizeIndex::saveSoon(const std::shared_ptr<Device>& d)
@@ -604,6 +895,6 @@ void SizeIndex::shutdown()
         }
 #endif
         if (!d->sizes.isEmpty() && d->saveQueued)
-            writeCache(d->key, d->scannedAt, d->sizes);   // keep the latest Mac sizes
+            writeCache(d->key, d->scannedAt, d->eventId, d->sizes);   // keep the latest Mac sizes
     }
 }

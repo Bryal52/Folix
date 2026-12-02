@@ -110,11 +110,14 @@ void Backend::removeRecursive(const QString& path)
 
 SizeMap aggregateSizes(const QString& root, const SizeMap& own)
 {
-    auto depth = [](const QString& p) { return p == QLatin1String("/") ? 0 : int(p.count(QLatin1Char('/'))); };
-    QStringList dirs = own.keys();
-    std::sort(dirs.begin(), dirs.end(), [&](const QString& a, const QString& b) { return depth(a) > depth(b); });
+    // Deepest folders first, so every folder already holds its children's totals when it is added up.
+    std::vector<std::pair<int, QString>> dirs;
+    dirs.reserve(size_t(own.size()));
+    for (auto it = own.cbegin(); it != own.cend(); ++it)
+        dirs.emplace_back(it.key() == QLatin1String("/") ? 0 : int(it.key().count(QLatin1Char('/'))), it.key());
+    std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     SizeMap total = own;
-    for (const QString& d : std::as_const(dirs)) {
+    for (const auto& [depth, d] : dirs) {
         if (d == root)
             continue;
         const auto it = total.find(parentPath(d));
@@ -162,6 +165,20 @@ SizeMap Backend::scanTree(const QString& root, const std::atomic_bool* cancel, c
             progress(files);
     }
     return aggregateSizes(root, own);
+}
+
+void Backend::readFolder(const QString& dir, qint64* ownBytes, QStringList* subfolders)
+{
+    qint64 sum = 0;
+    for (const Entry& e : list(dir)) {
+        if (e.isLink)
+            continue;
+        if (e.isDir)
+            subfolders->append(e.name);
+        else
+            sum += qMax<qint64>(0, e.size);
+    }
+    *ownBytes = sum;
 }
 
 qint64 Backend::dirSize(const QString& path, const std::atomic_bool* cancel)

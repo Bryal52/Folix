@@ -320,6 +320,11 @@ FilePanel::FilePanel(QWidget* parent) : QWidget(parent)
         m_model->applyDirSizes(indexSizes(m_model->entries()));
         updateStatus();
     });
+    // A scan or catch-up has ended: show the folder again with everything it found.
+    connect(&SizeIndex::instance(), &SizeIndex::finished, this, [this](const QString& id) {
+        if (m_backend && m_backend->id() == id && !m_dir.isEmpty())
+            reload();
+    });
     connect(&SizeIndex::instance(), &SizeIndex::progress, this, [this](const QString& id) {
         if (m_backend && m_backend->id() == id)
             updateStatus();

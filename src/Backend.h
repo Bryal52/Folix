@@ -87,6 +87,8 @@ public:
     virtual qint64 dirSize(const QString& path, const std::atomic_bool* cancel);
     // Sizes of every folder under root (root included).
     virtual SizeMap scanTree(const QString& root, const std::atomic_bool* cancel, const ScanProgress& progress);
+    // One folder, shallow: bytes of the files directly inside (counted like scanTree) and its subfolders.
+    virtual void readFolder(const QString& dir, qint64* ownBytes, QStringList* subfolders);
     // Folders a full scan should not enter (system partitions, virtual mounts).
     virtual bool skipInScan(const QString&) const { return false; }
     // URL that ffmpeg / the video player can open directly, or empty.
