@@ -14,6 +14,9 @@
 #include "SizeIndex.h"
 #include "Tools.h"
 
+#include <QUrl>
+#include <QTimer>
+#include <QDateTime>
 #include <QApplication>
 #include <QCursor>
 #include <QDrag>

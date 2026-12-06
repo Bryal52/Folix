@@ -4,6 +4,7 @@
 #include "../third_party/Packix/core/Temp.h"
 #include "../third_party/Packix/dialogs/Dialogs.h"
 
+#include <QSet>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>

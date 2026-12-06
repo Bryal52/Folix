@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QCollator>
 #include <QFileIconProvider>
+#include <QFileInfo>
 #include <QPalette>
 
 FileModel::FileModel(QObject* parent) : QAbstractTableModel(parent) {}

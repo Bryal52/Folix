@@ -3,6 +3,10 @@
 #include "Log.h"
 #include "SecureStore.h"
 
+#include <QFile>
+#include <QTimer>
+#include <QSet>
+#include <QDateTime>
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>

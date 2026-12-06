@@ -22,6 +22,8 @@
 #include "Tools.h"
 #include "Viewer.h"
 
+#include <QUrl>
+#include <QSet>
 #include <QApplication>
 #include <QCheckBox>
 #include <QPainter>

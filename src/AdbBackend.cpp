@@ -1,5 +1,6 @@
 #include "AdbBackend.h"
 
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>

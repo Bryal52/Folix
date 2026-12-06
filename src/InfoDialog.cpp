@@ -7,6 +7,9 @@
 #include "SizeIndex.h"
 #include "Tools.h"
 
+#include <QFile>
+#include <QTimer>
+#include <QDateTime>
 #include <QDialogButtonBox>
 #include <QFileInfo>
 #include <QFormLayout>

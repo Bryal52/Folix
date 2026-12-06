@@ -5,6 +5,8 @@
 #include "SizeIndex.h"
 #include "Tools.h"
 
+#include <QFileInfo>
+#include <QDateTime>
 #include <QAction>
 #include <QClipboard>
 #include <QDir>
