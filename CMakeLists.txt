@@ -55,6 +55,7 @@ set(FOLIX_SOURCES
     src/ArchiveBackend.cpp src/ArchiveBackend.h
     src/Shred.cpp src/Shred.h
     src/ShredDialog.cpp src/ShredDialog.h
+    src/Recovery.cpp src/Recovery.h
     resources/folix.qrc
 )
 
@@ -86,6 +87,12 @@ if(APPLE)
     add_dependencies(Folix FolixAgent)
     add_custom_command(TARGET Folix POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:FolixAgent> $<TARGET_BUNDLE_CONTENT_DIR:Folix>/MacOS/FolixAgent)
+
+    # "Недавно удалённые": reads the raw disk to find deleted files on FAT/exFAT (no Qt; runs as root when needed)
+    add_executable(FolixRecover recover/FolixRecover.cpp)
+    add_dependencies(Folix FolixRecover)
+    add_custom_command(TARGET Folix POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:FolixRecover> $<TARGET_BUNDLE_CONTENT_DIR:Folix>/MacOS/FolixRecover)
 elseif(WIN32)
     set(FOLIX_ICO ${CMAKE_CURRENT_BINARY_DIR}/folix.ico)
     add_custom_command(
@@ -152,3 +159,10 @@ target_link_libraries(tst_shred PRIVATE Qt6::Widgets Qt6::Concurrent)
 add_executable(tst_trash EXCLUDE_FROM_ALL tests/tst_trash.cpp src/Trash.cpp src/LocalBackend.cpp src/Backend.cpp src/Platform.cpp)
 target_include_directories(tst_trash PRIVATE src)
 target_link_libraries(tst_trash PRIVATE Qt6::Core)
+
+# Recovery check on throwaway disk images (macOS, not part of the app): cmake --build build --target tst_recover
+if(APPLE)
+    add_custom_target(tst_recover
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/recover_test.py $<TARGET_FILE:FolixRecover>
+        DEPENDS FolixRecover USES_TERMINAL)
+endif()

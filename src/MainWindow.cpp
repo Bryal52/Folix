@@ -21,6 +21,7 @@
 #include "Protection.h"
 #include "Shred.h"
 #include "ShredDialog.h"
+#include "Recovery.h"
 #include "SizeIndex.h"
 #include "Tools.h"
 #include "TrashWindow.h"
@@ -34,6 +35,7 @@
 #include <QPainterPath>
 #include <QPen>
 #include <QPointF>
+#include <QPolygonF>
 #include <QPointer>
 #include <QToolButton>
 #include <QDialogButtonBox>
@@ -155,6 +157,44 @@ QIcon trashIcon()
     return icon;
 }
 
+// A page with a green "bring back" arrow for "Недавно удалённые".
+QIcon recoverIcon()
+{
+    QIcon icon;
+    for (int px : {16, 32, 48}) {
+        QPixmap pm(px, px);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.scale(px / 16.0, px / 16.0);
+        QPainterPath page;
+        page.moveTo(2.5, 1.5);
+        page.lineTo(8.5, 1.5);
+        page.lineTo(11.5, 4.5);
+        page.lineTo(11.5, 14.5);
+        page.lineTo(2.5, 14.5);
+        page.closeSubpath();
+        p.setPen(QPen(QColor(142, 142, 147), 1.0));
+        p.setBrush(QColor(229, 229, 234));
+        p.drawPath(page);
+        p.drawLine(QPointF(8.5, 1.5), QPointF(8.5, 4.5));
+        p.drawLine(QPointF(8.5, 4.5), QPointF(11.5, 4.5));
+        // Round arrow, counter-clockwise, at the bottom right.
+        const QRectF ring(7.2, 7.2, 7.6, 7.6);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(52, 199, 89), 1.9, Qt::SolidLine, Qt::RoundCap));
+        p.drawArc(ring, 110 * 16, 260 * 16);
+        QPolygonF head;
+        head << QPointF(8.6, 6.4) << QPointF(12.3, 7.3) << QPointF(9.4, 9.9);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(52, 199, 89));
+        p.drawPolygon(head);
+        p.end();
+        icon.addPixmap(pm);
+    }
+    return icon;
+}
+
 QString macKey(QStandardPaths::StandardLocation loc)
 {
     return QStringLiteral("mac:") + QStandardPaths::writableLocation(loc);
@@ -216,6 +256,14 @@ MainWindow::MainWindow()
     trash->setToolTip(QStringLiteral("Корзина — недавно удалённое, восстановление"));
     connect(trash, &QToolButton::clicked, this, &MainWindow::openTrash);
     m_left->addToolWidget(trash);
+    auto* recover = new QToolButton;
+    recover->setAutoRaise(true);
+    recover->setFocusPolicy(Qt::NoFocus);
+    recover->setIcon(recoverIcon());
+    recover->setIconSize(QSize(18, 18));
+    recover->setToolTip(QStringLiteral("Недавно удалённые — вернуть файлы, удалённые с флешки или карты памяти"));
+    connect(recover, &QToolButton::clicked, this, [this] { Recovery::open(this); });
+    m_left->addToolWidget(recover);
     m_hiddenButton = new QToolButton;
     m_hiddenButton->setAutoRaise(true);
     m_hiddenButton->setFocusPolicy(Qt::NoFocus);
@@ -384,6 +432,7 @@ void MainWindow::buildMenus()
         [this] { openSpaceAnalyzer(); });
     add(viewMenu, QStringLiteral("Износ диска…"), {}, [] { DiskHealth::open(); });
     add(viewMenu, QStringLiteral("Корзина…"), {}, [this] { openTrash(); });
+    add(viewMenu, QStringLiteral("Недавно удалённые…"), {}, [this] { Recovery::open(this); });
     add(viewMenu, QStringLiteral("Поменять панели местами"), {QKeySequence(Qt::CTRL | Qt::Key_U)},
         [this] { swapPanels(); });
 
