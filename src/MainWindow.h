@@ -36,6 +36,7 @@ private:
     void makeDir();
     void renameItem();
     void removeItems();
+    void shredItems();
     void newConnection(FilePanel* panel);
     void editConnection(FilePanel* panel);
     void handleDrop(FilePanel* target, QObject* sourceView, const QList<QUrl>& urls, bool move);
@@ -77,6 +78,7 @@ private:
     QAction* m_actRename = nullptr;
     QAction* m_actNewDir = nullptr;
     QAction* m_actDelete = nullptr;
+    QAction* m_actShred = nullptr;
     QAction* m_actInfo = nullptr;
     QAction* m_actRefresh = nullptr;
     QAction* m_actFinder = nullptr;

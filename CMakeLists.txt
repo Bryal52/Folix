@@ -51,6 +51,8 @@ set(FOLIX_SOURCES
     src/SpaceAnalyzer.cpp src/SpaceAnalyzer.h
     src/DiskHealth.cpp src/DiskHealth.h src/DiskHealthReader.cpp src/DiskHealthReader.h
     src/ArchiveBackend.cpp src/ArchiveBackend.h
+    src/Shred.cpp src/Shred.h
+    src/ShredDialog.cpp src/ShredDialog.h
     resources/folix.qrc
 )
 
@@ -137,3 +139,9 @@ target_link_libraries(tst_diskhealth PRIVATE Qt6::Core)
 if(APPLE)
     target_link_libraries(tst_diskhealth PRIVATE "-framework IOKit" "-framework CoreFoundation")
 endif()
+
+# Deep cleaning check on a temp tree (not part of the app): cmake --build build --target tst_shred && build/tst_shred
+add_executable(tst_shred EXCLUDE_FROM_ALL tests/tst_shred.cpp src/Shred.cpp src/LocalBackend.cpp src/Backend.cpp
+    src/Platform.cpp src/JobDialog.cpp src/Tools.cpp src/Log.cpp)
+target_include_directories(tst_shred PRIVATE src)
+target_link_libraries(tst_shred PRIVATE Qt6::Widgets Qt6::Concurrent)
