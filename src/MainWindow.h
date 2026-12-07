@@ -51,6 +51,7 @@ private:
     void extractSelected(bool toOtherPanel);
     void showSettings();
     void openSpaceAnalyzer();
+    void openTrash();
     void buildDiskMenu(QMenu* menu);
     void ejectDrive();
     void startLocalServer();

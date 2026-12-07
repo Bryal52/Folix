@@ -1,6 +1,7 @@
 #include "LocalBackend.h"
 
 #include "Platform.h"
+#include "Trash.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -336,8 +337,10 @@ void LocalBackend::removeRecursive(const QString& path)
 
 void LocalBackend::moveToTrash(const QString& path)
 {
-    if (!QFile::moveToTrash(path))
+    QString inTrash;
+    if (!QFile::moveToTrash(path, &inTrash))
         throw FsError(QStringLiteral("Не удалось переместить в Корзину: %1").arg(path));
+    Trash::remember(path, inTrash);   // for "Восстановить" in the Trash window
 }
 
 void LocalBackend::rename(const QString& from, const QString& to)
