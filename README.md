@@ -14,13 +14,13 @@
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows" alt="Windows 10 / 11">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20">
   <img src="https://img.shields.io/badge/Qt-6-41CD52?logo=qt" alt="Qt 6">
-  <a href="https://github.com/Bryal52/Folix/releases/latest"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-1.3.0-0a84ff" alt="Версия 1.3.0"></a>
+  <a href="https://github.com/Bryal52/Folix/releases/latest"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-1.4.0-0a84ff" alt="Версия 1.4.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.3.0.dmg"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C_%D0%B4%D0%BB%D1%8F_macOS-1.3.0-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Скачать для macOS" height="36"></a>
+  <a href="https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.4.0.dmg"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C_%D0%B4%D0%BB%D1%8F_macOS-1.4.0-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Скачать для macOS" height="36"></a>
   &nbsp;
-  <a href="https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.3.0-windows-x64.zip"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C_%D0%B4%D0%BB%D1%8F_Windows-1.3.0-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Скачать для Windows" height="36"></a>
+  <a href="https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.4.0-windows-x64.zip"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C_%D0%B4%D0%BB%D1%8F_Windows-1.4.0-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Скачать для Windows" height="36"></a>
 </p>
 
 ---
@@ -43,6 +43,27 @@ Folix сам считает размер каждой папки и держит
 - Отдельная папка **«Приложения»** собирает все программы на Mac с их размерами.
 - Путь к любой строке можно скопировать: кнопка **«Копировать путь»**, правый клик или ⌘C / Ctrl+C.
 - После скана размеры сами обновляются во всех панелях.
+
+### ⚡ Быстрое копирование
+Внутри одного диска Mac файлы копируются мгновенно (клон APFS, без лишнего места). Мелкие файлы копируются в несколько потоков сразу, у больших чтение и запись идут одновременно. Даты и права файлов сохраняются. На Windows работает системный копировщик.
+
+### 🗑 Корзина
+Кнопка с корзиной вверху посередине показывает недавно удалённое: откуда файл, размер и когда удалён. Можно вернуть на прежнее место, удалить навсегда или очистить корзину.
+
+### ♻️ Недавно удалённые
+Возвращает файлы, удалённые с флешки или карты памяти (FAT32, exFAT, FAT16) мимо корзины: выберите диск, нажмите «Сканировать», отметьте нужное и «Восстановить…». Каждый файл помечен: цел или уже перезаписан. Восстанавливать можно только на другой диск. Со встроенного SSD удалённое вернуть нельзя: система стирает его сразу. Пока только на Mac.
+
+### 🔥 Глубокая очистка
+Правый клик → «Удалить без возможности восстановления…» (⌥⇧F8): файлы перезаписываются случайными данными и только потом удаляются. На жёстких дисках и флешках их потом не вернуть. На SSD полной гарантии нет, там лучшая защита — FileVault / BitLocker, и Folix честно об этом говорит.
+
+### 🩺 Износ диска
+Насколько изношен SSD в процентах и простая оценка («Отлично», «Хорошо», «Внимание», «Заменить»), плюс температура, время работы, сколько записано и прочитано, запасные ячейки и статус SMART. Многие USB-диски таких данных не отдают — Folix так и скажет.
+
+### 👁 Скрытые и системные файлы
+Кнопка с глазом вверху посередине (или ⇧⌘. / Ctrl+Shift+.) показывает и прячет скрытые и системные файлы.
+
+### 🔌 «Устройство недоступно»
+Если флешку извлекли, телефон отключили или FTP-сервер пропал, панель сразу показывает «Устройство недоступно» вместо старого списка, а когда устройство вернётся — открывает его снова.
 
 ### 🖼 Превью при наведении
 Наведите курсор на фото или видео, и через полсекунды появится миниатюра с разрешением и длительностью. По F3 открывается встроенный просмотр фото, видео и текста.
@@ -100,7 +121,7 @@ Folix записывает каждую ошибку: при копирован�
 Оба файла лежат на странице [релизов](https://github.com/Bryal52/Folix/releases/latest).
 
 ### 🍏 macOS
-1. Скачайте **[Folix-1.3.0.dmg](https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.3.0.dmg)**.
+1. Скачайте **[Folix-1.4.0.dmg](https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.4.0.dmg)**.
 2. Откройте его и перетащите **Folix** в папку **«Программы»**.
 3. При первом запуске macOS скажет, что не может проверить разработчика: у Folix нет платной подписи Apple. Откройте **Системные настройки → Конфиденциальность и безопасность** и внизу нажмите **«Всё равно открыть»**. Это нужно сделать только один раз.
 
@@ -109,7 +130,7 @@ Folix записывает каждую ошибку: при копирован�
 Для превью видео и работы с телефоном по USB: `brew install ffmpeg android-platform-tools`
 
 ### 🪟 Windows
-1. Скачайте **[Folix-1.3.0-windows-x64.zip](https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.3.0-windows-x64.zip)**.
+1. Скачайте **[Folix-1.4.0-windows-x64.zip](https://github.com/Bryal52/Folix/releases/latest/download/Folix-1.4.0-windows-x64.zip)**.
 2. Распакуйте архив в любое место, например в `C:\Программы\Folix`.
 3. Запустите **Folix.exe**. Если Windows покажет «Система Windows защитила ваш компьютер», нажмите **«Подробнее» → «Выполнить в любом случае»**: у Folix нет платной цифровой подписи.
 
