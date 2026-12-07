@@ -49,6 +49,7 @@ set(FOLIX_SOURCES
     src/Archives.cpp src/Archives.h
     src/Donate.cpp src/Donate.h
     src/SpaceAnalyzer.cpp src/SpaceAnalyzer.h
+    src/DiskHealth.cpp src/DiskHealth.h src/DiskHealthReader.cpp src/DiskHealthReader.h
     src/ArchiveBackend.cpp src/ArchiveBackend.h
     resources/folix.qrc
 )
@@ -66,6 +67,7 @@ if(APPLE)
     add_executable(Folix MACOSX_BUNDLE ${FOLIX_SOURCES} src/SecureStore.cpp ${FOLIX_ICNS})
     target_link_libraries(Folix PRIVATE
         "-framework Security" "-framework CoreFoundation" "-framework CoreServices")
+    target_link_libraries(Folix PRIVATE "-framework IOKit")   # disk wear (NVMe SMART)
     set_target_properties(Folix PROPERTIES
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/resources/Info.plist.in
         MACOSX_BUNDLE_BUNDLE_NAME Folix
@@ -127,3 +129,11 @@ add_executable(bench_copy EXCLUDE_FROM_ALL tests/bench_copy.cpp
 target_include_directories(bench_copy PRIVATE src)
 target_compile_definitions(bench_copy PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
 target_link_libraries(bench_copy PRIVATE packix_ui Qt6::Network)
+
+# Disk wear readout (not part of the app): cmake --build build --target tst_diskhealth && build/tst_diskhealth
+add_executable(tst_diskhealth EXCLUDE_FROM_ALL tests/tst_diskhealth.cpp src/DiskHealthReader.cpp)
+target_include_directories(tst_diskhealth PRIVATE src)
+target_link_libraries(tst_diskhealth PRIVATE Qt6::Core)
+if(APPLE)
+    target_link_libraries(tst_diskhealth PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
