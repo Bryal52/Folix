@@ -119,3 +119,11 @@ add_executable(tst_catchup EXCLUDE_FROM_ALL tests/tst_catchup.cpp src/SizeIndex.
 target_include_directories(tst_catchup PRIVATE src)
 target_compile_definitions(tst_catchup PRIVATE FOLIX_KEYCHAIN_SERVICE="FolixTest")
 target_link_libraries(tst_catchup PRIVATE Qt6::Core Qt6::Concurrent "-framework Security" "-framework CoreFoundation" "-framework CoreServices")
+
+# Copy speed check (not part of the app): cmake --build build --target bench_copy && build/bench_copy <from> <to>
+add_executable(bench_copy EXCLUDE_FROM_ALL tests/bench_copy.cpp
+    src/ArchiveBackend.cpp src/Archives.cpp src/Backend.cpp src/LocalBackend.cpp src/Platform.cpp
+    src/Operations.cpp src/JobDialog.cpp src/Tools.cpp src/Log.cpp)
+target_include_directories(bench_copy PRIVATE src)
+target_compile_definitions(bench_copy PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
+target_link_libraries(bench_copy PRIVATE packix_ui Qt6::Network)

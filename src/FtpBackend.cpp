@@ -257,6 +257,9 @@ CURL* FtpBackend::acquire()
     curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(h, CURLOPT_FTP_USE_EPSV, 0L);   // console servers often break on EPSV
+    // Bigger buffers: fewer round trips per megabyte (curl's defaults are 16 KB down, 64 KB up).
+    curl_easy_setopt(h, CURLOPT_BUFFERSIZE, 512L * 1024);
+    curl_easy_setopt(h, CURLOPT_UPLOAD_BUFFERSIZE, 2L * 1024 * 1024);
     curl_easy_setopt(h, CURLOPT_FTP_FILEMETHOD, long(CURLFTPMETHOD_SINGLECWD));
     curl_easy_setopt(h, CURLOPT_USERNAME, m_p.user.toUtf8().constData());
     curl_easy_setopt(h, CURLOPT_PASSWORD, m_p.password.toUtf8().constData());

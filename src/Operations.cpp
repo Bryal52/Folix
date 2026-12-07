@@ -9,6 +9,11 @@
 #include <QFileInfo>
 #include <QUuid>
 
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 namespace {
 
 // FAT32 cannot hold files of 4 GiB or more; webMAN understands name.66600, name.66601, ...
@@ -130,6 +135,107 @@ void removeEntry(Backend& b, const QString& dir, const Entry& e)
     }
 }
 
+// Between two places on this computer: folders first, then the small files on several threads
+// at once (each one costs more in opening and closing than in data), then the big files one by one
+// (one big file already keeps both disks busy; several would only make them seek).
+constexpr qint64 kSmallFile = 8LL << 20;
+
+int copyThreads()
+{
+    bool ok = false;
+    const int env = qEnvironmentVariableIntValue("FOLIX_COPY_THREADS", &ok);
+    return ok && env > 0 ? env : 8;
+}
+
+void copyLocal(JobState& st, Backend& src, Backend& dst, const TransferRequest& r, const QList<TopLevel>& tops,
+               qint64 total)
+{
+    struct Job {
+        int top;
+        const PlanItem* item;
+    };
+    std::vector<Job> small, big;
+    for (int i = 0; i < tops.size(); ++i) {
+        for (const PlanItem& it : tops[i].plan) {
+            if (st.cancel)
+                throw Cancelled();
+            if (it.isDir) {
+                try {
+                    dst.mkdir(it.dst);
+                } catch (const FsError&) {
+                    // usually "already exists"; real problems show up on the files inside
+                }
+            } else {
+                (it.size < kSmallFile ? small : big).push_back({i, &it});
+            }
+        }
+    }
+
+    std::vector<char> failed(tops.size(), 0);
+    std::mutex failedMutex;
+    std::atomic<qint64> done{0};
+    // A big file moves the bar while it is copied; small ones move it when each is done.
+    auto copyOne = [&](const Job& j, bool showProgress) {
+        const PlanItem& it = *j.item;
+        st.setCurrent(it.src);
+        const qint64 base = done.load();
+        try {
+            src.download(it.src, it.dst, [&st, base, total, showProgress](qint64 d, qint64) {
+                if (showProgress)
+                    st.setProgress(base + d, total);
+                return !st.cancel.load();
+            });
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const FsError& err) {
+            st.addError(it.src + QStringLiteral(": ") + err.message());
+            std::lock_guard lock(failedMutex);
+            failed[j.top] = 1;
+        }
+        st.setProgress(done += it.size, total);
+    };
+
+    // small files: workers take the next one from a shared counter
+    std::atomic<size_t> next{0};
+    auto worker = [&] {
+        try {
+            for (size_t i; !st.cancel && (i = next++) < small.size();)
+                copyOne(small[i], false);
+        } catch (const Cancelled&) {
+            st.cancel = true;
+        }
+    };
+    const int n = int(qMin<size_t>(copyThreads(), small.size()));
+    std::vector<std::thread> pool;
+    for (int i = 1; i < n; ++i)
+        pool.emplace_back(worker);
+    if (n > 0)
+        worker();
+    for (std::thread& t : pool)
+        t.join();
+    if (st.cancel)
+        throw Cancelled();
+
+    for (const Job& j : big) {
+        if (st.cancel)
+            throw Cancelled();
+        copyOne(j, true);
+    }
+
+    if (!r.move)
+        return;
+    for (int i = 0; i < tops.size(); ++i) {
+        if (failed[i])
+            continue;
+        st.setCurrent(QStringLiteral("Удаление оригинала: ") + tops[i].entry.name);
+        try {
+            removeEntry(src, r.srcDir, tops[i].entry);
+        } catch (const FsError& err) {
+            st.addError(tops[i].entry.name + QStringLiteral(": ") + err.message());
+        }
+    }
+}
+
 } // namespace
 
 void runTransfer(JobState& st, const TransferRequest& r)
@@ -224,6 +330,11 @@ void runTransfer(JobState& st, const TransferRequest& r)
         for (const PlanItem& p : std::as_const(t.plan))
             total += p.size * factor;
         tops.append(t);
+    }
+
+    if (src.isLocal() && dstLocal) {
+        copyLocal(st, src, dst, r, tops, total);
+        return;
     }
 
     qint64 base = 0;

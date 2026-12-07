@@ -19,6 +19,8 @@
 #ifdef Q_OS_MACOS
 #include <fcntl.h>
 #include <sys/attr.h>
+#include <sys/clonefile.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
 #include <unistd.h>
@@ -32,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -68,6 +71,192 @@ void copyRange(const QString& from, const QString& to, qint64 offset, qint64 len
             throw Cancelled();
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole-file copies (F5 between two places on this computer), as fast as the disks allow.
+
+#ifdef Q_OS_MACOS
+// Same APFS disk: a clone shares the data blocks, so even a huge file is copied at once.
+bool cloneFile(const QString& from, const QString& to)
+{
+    const QByteArray f = QFile::encodeName(from);
+    const QByteArray t = QFile::encodeName(to);
+    if (::clonefile(f.constData(), t.constData(), 0) == 0)
+        return true;
+    struct stat st {};
+    if (errno == EEXIST && ::lstat(t.constData(), &st) == 0 && S_ISREG(st.st_mode)) {
+        ::unlink(t.constData());   // replacing a file the user agreed to overwrite
+        return ::clonefile(f.constData(), t.constData(), 0) == 0;
+    }
+    return false;
+}
+
+// The copy keeps the original's dates and permissions, like Finder does.
+void copyDatesAndMode(const QString& from, const QString& to)
+{
+    struct stat st {};
+    const QByteArray t = QFile::encodeName(to);
+    if (::stat(QFile::encodeName(from).constData(), &st) != 0)
+        return;
+    const struct timespec times[2] = {st.st_atimespec, st.st_mtimespec};
+    ::utimensat(AT_FDCWD, t.constData(), times, 0);
+    ::chmod(t.constData(), st.st_mode & 07777);
+}
+#endif
+
+#ifdef Q_OS_WIN
+struct WinCopy {
+    const Progress* cb = nullptr;
+    bool cancelled = false;
+};
+
+DWORD CALLBACK winCopyProgress(LARGE_INTEGER total, LARGE_INTEGER done, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD,
+                               HANDLE, HANDLE, LPVOID data)
+{
+    auto* c = static_cast<WinCopy*>(data);
+    if (*c->cb && !(*c->cb)(done.QuadPart, total.QuadPart)) {
+        c->cancelled = true;
+        return PROGRESS_CANCEL;
+    }
+    return PROGRESS_CONTINUE;
+}
+#endif
+
+// Reads on its own thread while the caller writes, so both disks are busy all the time.
+void pipedCopy(QFile& in, QFile& out, qint64 total, const QString& from, const QString& to, const Progress& cb)
+{
+    constexpr int kBufs = 3;
+    constexpr qint64 kBuf = 8 << 20;
+    std::vector<QByteArray> bufs(kBufs, QByteArray(kBuf, Qt::Uninitialized));
+    std::vector<qint64> sizes(kBufs, 0);
+    std::mutex m;
+    std::condition_variable cv;
+    int filled = 0, readAt = 0, writeAt = 0;
+    bool stop = false, readFailed = false;
+
+    std::thread reader([&] {
+        qint64 remaining = total;
+        while (remaining > 0) {
+            {
+                std::unique_lock lock(m);
+                cv.wait(lock, [&] { return stop || filled < kBufs; });
+                if (stop)
+                    return;
+            }
+            const qint64 n = in.read(bufs[readAt].data(), qMin(kBuf, remaining));
+            std::lock_guard lock(m);
+            if (n <= 0) {
+                readFailed = true;
+                cv.notify_all();
+                return;
+            }
+            sizes[readAt] = n;
+            readAt = (readAt + 1) % kBufs;
+            ++filled;
+            remaining -= n;
+            cv.notify_all();
+        }
+    });
+    auto finish = [&] {
+        {
+            std::lock_guard lock(m);
+            stop = true;
+        }
+        cv.notify_all();
+        reader.join();
+    };
+
+    try {
+        qint64 done = 0;
+        while (done < total) {
+            {
+                std::unique_lock lock(m);
+                cv.wait(lock, [&] { return filled > 0 || readFailed; });
+                if (filled == 0)
+                    throw FsError(QStringLiteral("Ошибка чтения %1").arg(from));
+            }
+            const qint64 n = sizes[writeAt];
+            if (out.write(bufs[writeAt].constData(), n) != n)
+                throw FsError(QStringLiteral("Ошибка записи %1: %2").arg(to, out.errorString()));
+            {
+                std::lock_guard lock(m);
+                writeAt = (writeAt + 1) % kBufs;
+                --filled;
+            }
+            cv.notify_all();
+            done += n;
+            if (cb && !cb(done, total))
+                throw Cancelled();
+        }
+    } catch (...) {
+        finish();
+        throw;
+    }
+    finish();
+}
+
+void copyWhole(const QString& from, const QString& to, const Progress& cb)
+{
+#ifdef Q_OS_MACOS
+    if (cloneFile(from, to)) {
+        const qint64 size = QFileInfo(from).size();
+        if (cb)
+            cb(size, size);
+        return;
+    }
+#elif defined(Q_OS_WIN)
+    // The system copier: unbuffered for big files, block cloning on ReFS, keeps dates.
+    WinCopy ctx{&cb, false};
+    BOOL cancel = FALSE;
+    const std::wstring f = QDir::toNativeSeparators(from).toStdWString();
+    const std::wstring t = QDir::toNativeSeparators(to).toStdWString();
+    const DWORD flags = QFileInfo(from).size() >= (256LL << 20) ? COPY_FILE_NO_BUFFERING : 0;
+    if (!CopyFileExW(f.c_str(), t.c_str(), winCopyProgress, &ctx, &cancel, flags)) {
+        const DWORD err = GetLastError();
+        if (ctx.cancelled)
+            throw Cancelled();
+        throw FsError(QStringLiteral("Не удалось скопировать %1: %2")
+                          .arg(from, QString::fromStdString(std::system_category().message(int(err))).trimmed()));
+    }
+    return;
+#endif
+    QFile in(from);
+    if (!in.open(QIODevice::ReadOnly | QIODevice::Unbuffered))
+        throw FsError(QStringLiteral("Не удалось открыть %1: %2").arg(from, in.errorString()));
+    QFile out(to);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Unbuffered))
+        throw FsError(QStringLiteral("Не удалось создать %1: %2").arg(to, out.errorString()));
+    const qint64 total = in.size();
+    try {
+        if (total >= (16LL << 20)) {
+            pipedCopy(in, out, total, from, to, cb);
+        } else {
+            QByteArray buf(int(qMax<qint64>(total, 1)), Qt::Uninitialized);
+            qint64 done = 0;
+            while (done < total) {
+                const qint64 n = in.read(buf.data(), total - done);
+                if (n <= 0)
+                    throw FsError(QStringLiteral("Ошибка чтения %1").arg(from));
+                if (out.write(buf.constData(), n) != n)
+                    throw FsError(QStringLiteral("Ошибка записи %1: %2").arg(to, out.errorString()));
+                done += n;
+            }
+            if (cb && !cb(total, total))
+                throw Cancelled();
+        }
+    } catch (const Cancelled&) {
+        out.close();
+        QFile::remove(to);
+        throw;
+    }
+#ifdef Q_OS_MACOS
+    out.close();
+    copyDatesAndMode(from, to);
+#else
+    out.setFileTime(QFileInfo(from).lastModified(), QFileDevice::FileModificationTime);
+    out.close();
+#endif
 }
 
 } // namespace
@@ -153,19 +342,35 @@ void LocalBackend::moveToTrash(const QString& path)
 
 void LocalBackend::rename(const QString& from, const QString& to)
 {
-    if (!QDir().rename(from, to))
+    // Only a real rename. Qt would quietly copy a file to another disk instead (slowly, with no
+    // progress and no way to cancel); moves between disks go through the fast copy, then delete.
+#ifdef Q_OS_WIN
+    const std::wstring f = QDir::toNativeSeparators(from).toStdWString();
+    const std::wstring t = QDir::toNativeSeparators(to).toStdWString();
+    const bool ok = MoveFileExW(f.c_str(), t.c_str(), 0);
+#else
+    const bool ok = !QFileInfo::exists(to)
+        && ::rename(QFile::encodeName(from).constData(), QFile::encodeName(to).constData()) == 0;
+#endif
+    if (!ok)
         throw FsError(QStringLiteral("Не удалось переименовать %1").arg(from));
 }
 
 void LocalBackend::download(const QString& path, const QString& localFile, const Progress& cb, bool append)
 {
-    copyRange(path, localFile, 0, -1, append, cb);
+    if (append)
+        copyRange(path, localFile, 0, -1, true, cb);
+    else
+        copyWhole(path, localFile, cb);
 }
 
 void LocalBackend::upload(const QString& localFile, const QString& path, const Progress& cb,
                           qint64 offset, qint64 length)
 {
-    copyRange(localFile, path, offset, length, false, cb);
+    if (offset == 0 && length < 0)
+        copyWhole(localFile, path, cb);
+    else
+        copyRange(localFile, path, offset, length, false, cb);
 }
 
 QByteArray LocalBackend::read(const QString& path, qint64 maxBytes)
