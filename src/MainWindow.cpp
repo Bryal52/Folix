@@ -18,6 +18,8 @@
 #include "Platform.h"
 #include "Preview.h"
 #include "Protection.h"
+#include "Shred.h"
+#include "ShredDialog.h"
 #include "SizeIndex.h"
 #include "Tools.h"
 #include "Viewer.h"
@@ -230,6 +232,10 @@ void MainWindow::buildMenus()
                       {Qt::Key_F8, QKeySequence(Qt::CTRL | Qt::Key_8), QKeySequence(Qt::CTRL | Qt::Key_Backspace),
                        Qt::Key_Delete},
                       [this] { removeItems(); });
+    m_actShred = add(file, QStringLiteral("Удалить без возможности восстановления…"),
+                     {QKeySequence(Qt::SHIFT | Qt::ALT | Qt::Key_F8)}, [this] { shredItems(); });
+    connect(file, &QMenu::aboutToShow, this, [this] { m_actShred->setEnabled(Shred::supported(m_active->backend().get())); });
+    connect(file, &QMenu::aboutToHide, this, [this] { m_actShred->setEnabled(true); });
     file->addSeparator();
     m_actFinder = add(file, QStringLiteral("Показать в ") + Platform::fileManagerName(),
                       {QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_R)}, [this] {
@@ -714,6 +720,24 @@ void MainWindow::removeItems()
     reportErrors(this, QStringLiteral("Не всё удалось удалить"), r);
 }
 
+void MainWindow::shredItems()
+{
+    if (JobDialog::busy())
+        return;
+    FilePanel* p = m_active;
+    const QList<Entry> items = p->selectedEntries();
+    if (items.isEmpty() || !Shred::supported(p->backend().get()))
+        return;
+    if (!guardModify(p, items, QStringLiteral("Уничтожить")))
+        return;
+    const BackendPtr b = p->backend();
+    const QString dir = p->dir();
+    if (!ShredDialog::exec(this, dir, items))
+        return;
+    SizeIndex::instance().refresh(b, dir);
+    p->reload();
+}
+
 void MainWindow::newConnection(FilePanel* panel)
 {
     ConnectionDialog dlg(this);
@@ -782,7 +806,7 @@ void MainWindow::about()
     QString text = QStringLiteral(
         "Быстрый двухпанельный файловый менеджер.\n\n"
         "F3 — просмотр\nF5 — копировать в другую панель\nF6 — переместить\nF7 — новая папка\n"
-        "F8 или ⌘⌫ — удалить\n⇧F6 или F2 — переименовать\n\n"
+        "F8 или ⌘⌫ — удалить\n⌥⇧F8 — удалить без возможности восстановления\n⇧F6 или F2 — переименовать\n\n"
         "Размеры папок считаются сами: на компьютере при запуске, на устройствах при подключении (⇧⌘R — заново)\n"
         "⌘I или кнопка «Информация» — свойства\n⌘C / ⌘X / ⌘V — копировать, вырезать, вставить (и с %1 тоже)\n"
         "Правый клик — меню действий\nПробел — пересчитать размер папки\nTab — другая панель\n⌫ или ⌘↑ — на уровень выше\n"
@@ -923,6 +947,8 @@ void MainWindow::showContextMenu(FilePanel* panel, const QPoint& globalPos, bool
         menu.addAction(m_actRename);
         menu.addSeparator();
         menu.addAction(m_actDelete);
+        m_actShred->setEnabled(Shred::supported(panel->backend().get()));
+        menu.addAction(m_actShred);
         menu.addSeparator();
         if (local)
             menu.addAction(m_actFinder);
@@ -941,6 +967,7 @@ void MainWindow::showContextMenu(FilePanel* panel, const QPoint& globalPos, bool
     }
     menu.exec(globalPos);
     m_actPaste->setEnabled(true);
+    m_actShred->setEnabled(true);
 }
 
 bool MainWindow::loadArchive(const QString& path, ArchiveSession* out)
