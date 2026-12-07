@@ -50,6 +50,8 @@ set(FOLIX_SOURCES
     src/Donate.cpp src/Donate.h
     src/SpaceAnalyzer.cpp src/SpaceAnalyzer.h
     src/DiskHealth.cpp src/DiskHealth.h src/DiskHealthReader.cpp src/DiskHealthReader.h
+    src/Trash.cpp src/Trash.h
+    src/TrashWindow.cpp src/TrashWindow.h
     src/ArchiveBackend.cpp src/ArchiveBackend.h
     src/Shred.cpp src/Shred.h
     src/ShredDialog.cpp src/ShredDialog.h
@@ -96,7 +98,7 @@ elseif(WIN32)
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/folix.rc PROPERTIES OBJECT_DEPENDS ${FOLIX_ICO})
 
     add_executable(Folix WIN32 ${FOLIX_SOURCES} src/SecureStore_win.cpp ${CMAKE_CURRENT_BINARY_DIR}/folix.rc)
-    target_link_libraries(Folix PRIVATE crypt32)
+    target_link_libraries(Folix PRIVATE crypt32 advapi32)   # advapi32: user SID for the Recycle Bin
 else()
     message(FATAL_ERROR "Folix is built for macOS and Windows")
 endif()
@@ -108,25 +110,25 @@ folix_bundle_packix(Folix)
 
 # Archive tests (not part of the app): cmake --build build --target tst_archive && build/tst_archive
 add_executable(tst_archive EXCLUDE_FROM_ALL tests/tst_archive.cpp
-    src/ArchiveBackend.cpp src/Archives.cpp src/Backend.cpp src/LocalBackend.cpp src/Platform.cpp
+    src/ArchiveBackend.cpp src/Archives.cpp src/Backend.cpp src/LocalBackend.cpp src/Trash.cpp src/Platform.cpp
     src/Operations.cpp src/JobDialog.cpp src/Tools.cpp src/Log.cpp)
 target_include_directories(tst_archive PRIVATE src)
 target_compile_definitions(tst_archive PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
 target_link_libraries(tst_archive PRIVATE packix_ui Qt6::Network)
 
 # Scan speed check (not part of the app): cmake --build build --target bench_scan && build/bench_scan /
-add_executable(bench_scan EXCLUDE_FROM_ALL tests/bench_scan.cpp src/LocalBackend.cpp src/Backend.cpp src/Platform.cpp)
+add_executable(bench_scan EXCLUDE_FROM_ALL tests/bench_scan.cpp src/LocalBackend.cpp src/Trash.cpp src/Backend.cpp src/Platform.cpp)
 target_include_directories(bench_scan PRIVATE src)
 target_link_libraries(bench_scan PRIVATE Qt6::Core)
 add_executable(tst_catchup EXCLUDE_FROM_ALL tests/tst_catchup.cpp src/SizeIndex.cpp src/SizeIndex.h src/SecureStore.cpp
-    src/LocalBackend.cpp src/Backend.cpp src/Platform.cpp src/Log.cpp)
+    src/LocalBackend.cpp src/Trash.cpp src/Backend.cpp src/Platform.cpp src/Log.cpp)
 target_include_directories(tst_catchup PRIVATE src)
 target_compile_definitions(tst_catchup PRIVATE FOLIX_KEYCHAIN_SERVICE="FolixTest")
 target_link_libraries(tst_catchup PRIVATE Qt6::Core Qt6::Concurrent "-framework Security" "-framework CoreFoundation" "-framework CoreServices")
 
 # Copy speed check (not part of the app): cmake --build build --target bench_copy && build/bench_copy <from> <to>
 add_executable(bench_copy EXCLUDE_FROM_ALL tests/bench_copy.cpp
-    src/ArchiveBackend.cpp src/Archives.cpp src/Backend.cpp src/LocalBackend.cpp src/Platform.cpp
+    src/ArchiveBackend.cpp src/Archives.cpp src/Backend.cpp src/LocalBackend.cpp src/Trash.cpp src/Platform.cpp
     src/Operations.cpp src/JobDialog.cpp src/Tools.cpp src/Log.cpp)
 target_include_directories(bench_copy PRIVATE src)
 target_compile_definitions(bench_copy PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
@@ -141,7 +143,12 @@ if(APPLE)
 endif()
 
 # Deep cleaning check on a temp tree (not part of the app): cmake --build build --target tst_shred && build/tst_shred
-add_executable(tst_shred EXCLUDE_FROM_ALL tests/tst_shred.cpp src/Shred.cpp src/LocalBackend.cpp src/Backend.cpp
+add_executable(tst_shred EXCLUDE_FROM_ALL tests/tst_shred.cpp src/Shred.cpp src/Trash.cpp src/LocalBackend.cpp src/Backend.cpp
     src/Platform.cpp src/JobDialog.cpp src/Tools.cpp src/Log.cpp)
 target_include_directories(tst_shred PRIVATE src)
 target_link_libraries(tst_shred PRIVATE Qt6::Widgets Qt6::Concurrent)
+
+# Trash tests (not part of the app): cmake --build build --target tst_trash && build/tst_trash [/Volumes/Test]
+add_executable(tst_trash EXCLUDE_FROM_ALL tests/tst_trash.cpp src/Trash.cpp src/LocalBackend.cpp src/Backend.cpp src/Platform.cpp)
+target_include_directories(tst_trash PRIVATE src)
+target_link_libraries(tst_trash PRIVATE Qt6::Core)

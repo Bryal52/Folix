@@ -23,6 +23,7 @@
 #include "ShredDialog.h"
 #include "SizeIndex.h"
 #include "Tools.h"
+#include "TrashWindow.h"
 #include "Viewer.h"
 
 #include <QUrl>
@@ -31,6 +32,8 @@
 #include <QCheckBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPen>
+#include <QPointF>
 #include <QPointer>
 #include <QToolButton>
 #include <QDialogButtonBox>
@@ -121,6 +124,37 @@ QIcon spaceIcon()
     return icon;
 }
 
+// Trash can for the "Корзина" button.
+QIcon trashIcon()
+{
+    QIcon icon;
+    for (int px : {16, 32, 48}) {
+        QPixmap pm(px, px);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.scale(px / 16.0, px / 16.0);
+        const QColor gray(142, 142, 147);
+        p.setPen(Qt::NoPen);
+        p.setBrush(gray);
+        p.drawRoundedRect(QRectF(6, 1.2, 4, 2.2), 0.8, 0.8);    // handle
+        p.drawRoundedRect(QRectF(2.2, 2.8, 11.6, 1.8), 0.9, 0.9); // lid
+        QPainterPath body;
+        body.moveTo(3.4, 5.4);
+        body.lineTo(12.6, 5.4);
+        body.lineTo(11.7, 14.8);
+        body.lineTo(4.3, 14.8);
+        body.closeSubpath();
+        p.drawPath(body);
+        p.setPen(QPen(QColor(255, 255, 255, 170), 0.9, Qt::SolidLine, Qt::RoundCap));
+        for (double x : {6.1, 8.0, 9.9})
+            p.drawLine(QPointF(x, 7.0), QPointF(x + (x - 8.0) * 0.08, 13.2));
+        p.end();
+        icon.addPixmap(pm);
+    }
+    return icon;
+}
+
 QString macKey(QStandardPaths::StandardLocation loc)
 {
     return QStringLiteral("mac:") + QStandardPaths::writableLocation(loc);
@@ -174,6 +208,14 @@ MainWindow::MainWindow()
     health->setToolTip(QStringLiteral("Износ диска — здоровье SSD и других дисков"));
     connect(health, &QToolButton::clicked, this, [] { DiskHealth::open(); });
     m_left->addToolWidget(health);
+    auto* trash = new QToolButton;
+    trash->setAutoRaise(true);
+    trash->setFocusPolicy(Qt::NoFocus);
+    trash->setIcon(trashIcon());
+    trash->setIconSize(QSize(18, 18));
+    trash->setToolTip(QStringLiteral("Корзина — недавно удалённое, восстановление"));
+    connect(trash, &QToolButton::clicked, this, &MainWindow::openTrash);
+    m_left->addToolWidget(trash);
     m_hiddenButton = new QToolButton;
     m_hiddenButton->setAutoRaise(true);
     m_hiddenButton->setFocusPolicy(Qt::NoFocus);
@@ -341,6 +383,7 @@ void MainWindow::buildMenus()
     add(viewMenu, QStringLiteral("Анализ места…"), {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A)},
         [this] { openSpaceAnalyzer(); });
     add(viewMenu, QStringLiteral("Износ диска…"), {}, [] { DiskHealth::open(); });
+    add(viewMenu, QStringLiteral("Корзина…"), {}, [this] { openTrash(); });
     add(viewMenu, QStringLiteral("Поменять панели местами"), {QKeySequence(Qt::CTRL | Qt::Key_U)},
         [this] { swapPanels(); });
 
@@ -1129,6 +1172,19 @@ void MainWindow::openSpaceAnalyzer()
             p->navigate(path);
         else if (!key.isEmpty())
             p->setLocation(key, path);
+        setActive(p);
+        raise();
+        activateWindow();
+    });
+}
+
+void MainWindow::openTrash()
+{
+    TrashWindow::open([this](const QString& dir, const QString& selectName) {
+        FilePanel* p = m_active;
+        if (!p->backend() || !p->backend()->isLocal())
+            p->setLocation(QStringLiteral("mac:") + dir, dir);
+        p->navigate(dir, selectName);
         setActive(p);
         raise();
         activateWindow();
