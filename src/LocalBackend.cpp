@@ -340,6 +340,23 @@ void LocalBackend::moveToTrash(const QString& path)
         throw FsError(QStringLiteral("Не удалось переместить в Корзину: %1").arg(path));
 }
 
+QString LocalBackend::unavailableReason(const QString& dir)
+{
+#ifdef Q_OS_WIN
+    if (dir.size() >= 2 && dir[1] == QLatin1Char(':') && !QFileInfo::exists(dir.left(2) + QLatin1Char('/')))
+        return QStringLiteral("Диск %1 извлечён или отключён.").arg(dir.left(2));
+#else
+    if (dir.startsWith(QLatin1String("/Volumes/"))) {
+        const int slash = dir.indexOf(QLatin1Char('/'), 9);
+        const QString root = slash < 0 ? dir : dir.left(slash);
+        // An unmounted drive leaves no folder, or an empty one that is not a mount point.
+        if (!QFileInfo(root).isDir() || QStorageInfo(root).rootPath() != root)
+            return QStringLiteral("Диск «%1» извлечён или отключён.").arg(root.mid(9));
+    }
+#endif
+    return {};
+}
+
 void LocalBackend::rename(const QString& from, const QString& to)
 {
     // Only a real rename. Qt would quietly copy a file to another disk instead (slowly, with no

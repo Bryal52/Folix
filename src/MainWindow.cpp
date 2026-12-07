@@ -27,6 +27,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPointer>
 #include <QToolButton>
 #include <QDialogButtonBox>
@@ -68,6 +69,32 @@ struct ArchiveSession {
 namespace {
 
 // Pie chart for the "Анализ места" button.
+// An eye: the switch for hidden and system files.
+QIcon hiddenIcon()
+{
+    QIcon icon;
+    for (const QIcon::Mode mode : {QIcon::Normal, QIcon::Disabled}) {
+        QPixmap pm(36, 36);
+        pm.setDevicePixelRatio(2);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing);
+        QColor c = QApplication::palette().color(mode == QIcon::Disabled ? QPalette::Disabled : QPalette::Active,
+                                                 QPalette::WindowText);
+        p.setPen(QPen(c, 1.5));
+        QPainterPath eye;
+        eye.moveTo(1.5, 9);
+        eye.quadTo(9, 1.5, 16.5, 9);
+        eye.quadTo(9, 16.5, 1.5, 9);
+        p.drawPath(eye);
+        p.setBrush(c);
+        p.drawEllipse(QPointF(9, 9), 2.6, 2.6);
+        p.end();
+        icon.addPixmap(pm, mode);
+    }
+    return icon;
+}
+
 QIcon spaceIcon()
 {
     QIcon icon;
@@ -136,6 +163,14 @@ MainWindow::MainWindow()
     space->setToolTip(QStringLiteral("Анализ места — что занимает диск"));
     connect(space, &QToolButton::clicked, this, &MainWindow::openSpaceAnalyzer);
     m_left->addToolWidget(space);
+    m_hiddenButton = new QToolButton;
+    m_hiddenButton->setAutoRaise(true);
+    m_hiddenButton->setFocusPolicy(Qt::NoFocus);
+    m_hiddenButton->setCheckable(true);
+    m_hiddenButton->setIcon(hiddenIcon());
+    m_hiddenButton->setIconSize(QSize(18, 18));
+    m_hiddenButton->setToolTip(QStringLiteral("Скрытые и системные файлы: показать / спрятать (⇧⌘.)"));
+    m_left->addToolWidget(m_hiddenButton);
     m_left->addToolWidget(new DonateButton);
     m_active = m_left;
 
@@ -257,13 +292,19 @@ void MainWindow::buildMenus()
 
     QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("Вид"));
     m_actRefresh = add(viewMenu, QStringLiteral("Обновить"), {QKeySequence(Qt::CTRL | Qt::Key_R)}, [this] { m_active->reload(); });
-    m_hiddenAction = add(viewMenu, QStringLiteral("Показывать скрытые файлы"),
+    m_hiddenAction = add(viewMenu, QStringLiteral("Показывать скрытые и системные файлы"),
         {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Period), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Greater)},
         [this] {
             m_left->setShowHidden(m_hiddenAction->isChecked());
             m_right->setShowHidden(m_hiddenAction->isChecked());
         });
     m_hiddenAction->setCheckable(true);
+    // The eye button and the menu item are one switch.
+    connect(m_hiddenAction, &QAction::toggled, m_hiddenButton, &QToolButton::setChecked);
+    connect(m_hiddenButton, &QToolButton::clicked, this, [this](bool on) {
+        if (m_hiddenAction->isChecked() != on)
+            m_hiddenAction->trigger();
+    });
     viewMenu->addSeparator();
     add(viewMenu, QStringLiteral("Размер выделенных папок (Пробел)"), {}, [this] { m_active->calcSelectedSizes(); });
     add(viewMenu, QStringLiteral("Размер всех папок"),

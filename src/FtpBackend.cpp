@@ -1,5 +1,6 @@
 #include "FtpBackend.h"
 
+#include <QTcpSocket>
 #include <QDateTime>
 #include <QFile>
 #include <QRegularExpression>
@@ -360,6 +361,18 @@ void FtpBackend::quote(const QStringList& commands)
 void FtpBackend::mkdir(const QString& path) { quote({QStringLiteral("MKD ") + path}); }
 void FtpBackend::removeFile(const QString& path) { quote({QStringLiteral("DELE ") + path}); }
 void FtpBackend::removeDir(const QString& path) { quote({QStringLiteral("RMD ") + path}); }
+
+QString FtpBackend::unavailableReason(const QString&)
+{
+    QTcpSocket s;
+    s.connectToHost(m_p.host, quint16(m_p.port));
+    if (s.waitForConnected(3000)) {
+        s.abort();
+        return {};
+    }
+    return QStringLiteral("Нет связи с «%1» (%2:%3). Проверьте, что устройство включено, в той же сети "
+                          "и FTP-сервер на нём запущен.").arg(m_p.name, m_p.host).arg(m_p.port);
+}
 
 void FtpBackend::rename(const QString& from, const QString& to)
 {

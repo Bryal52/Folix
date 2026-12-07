@@ -94,6 +94,9 @@ public:
     // URL that ffmpeg / the video player can open directly, or empty.
     virtual QString mediaUrl(const QString&) const { return {}; }
     virtual qint64 freeSpace(const QString&) { return -1; }
+    // Why the device holding dir cannot be reached right now (ejected drive, unplugged phone,
+    // FTP server gone), or empty when it is there. May block for a few seconds: not on the UI thread.
+    virtual QString unavailableReason(const QString&) { return {}; }
 };
 
 using BackendPtr = std::shared_ptr<Backend>;

@@ -11,6 +11,7 @@
 class FileModel;
 class QHBoxLayout;
 class QLabel;
+class QStackedWidget;
 class QLineEdit;
 class QThreadPool;
 class QToolButton;
@@ -104,6 +105,8 @@ private:
     QHash<QString, qint64> indexSizes(const QList<Entry>& entries) const;
     void hideHover();
     void applyTint();
+    void showUnavailable(const QString& dir, const QString& reason);
+    void checkPresence();
 
     BackendPtr m_backend;
     QString m_key;
@@ -124,5 +127,12 @@ private:
     QThreadPool* m_pool;
 
     QTimer m_hoverTimer;
+    QStackedWidget* m_stack = nullptr;
+    QWidget* m_offline = nullptr;
+    QLabel* m_offlineIcon = nullptr;
+    QLabel* m_offlineText = nullptr;
+    QTimer m_presence;
+    bool m_unavailable = false;
+    bool m_presenceBusy = false;
     int m_hoverRow = -1;
 };

@@ -30,7 +30,10 @@
 #include <QMimeData>
 #include <QPointer>
 #include <QProcess>
+#include <QPushButton>
 #include <QSignalBlocker>
+#include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QThreadPool>
 #include <QToolButton>
@@ -44,6 +47,7 @@ const char* kPanelMime = "application/x-folix-panel";
 struct ListResult {
     bool ok = false;
     QString error;
+    QString unavailable;   // the device itself is gone
     QList<Entry> entries;
 };
 
@@ -273,13 +277,64 @@ FilePanel::FilePanel(QWidget* parent) : QWidget(parent)
     sf.setPointSizeF(sf.pointSizeF() - 1);
     m_status->setFont(sf);
 
+    // Shown instead of the list when the device is ejected, unplugged or out of reach.
+    m_offline = new QWidget(this);
+    m_offlineIcon = new QLabel(m_offline);
+    m_offlineIcon->setAlignment(Qt::AlignCenter);
+    auto* offlineTitle = new QLabel(QStringLiteral("Устройство недоступно"), m_offline);
+    offlineTitle->setAlignment(Qt::AlignCenter);
+    QFont tf = offlineTitle->font();
+    tf.setPointSizeF(tf.pointSizeF() + 5);
+    tf.setBold(true);
+    offlineTitle->setFont(tf);
+    m_offlineText = new QLabel(m_offline);
+    m_offlineText->setAlignment(Qt::AlignCenter);
+    m_offlineText->setWordWrap(true);
+    m_offlineText->setTextFormat(Qt::PlainText);
+    m_offlineText->setForegroundRole(QPalette::PlaceholderText);
+    auto* retry = new QPushButton(QStringLiteral("Повторить"), m_offline);
+    auto* home = new QPushButton(QStringLiteral("Домашняя папка"), m_offline);
+    for (QPushButton* b : {retry, home}) {
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setAutoDefault(false);
+    }
+    connect(retry, &QPushButton::clicked, this, [this] { reload(); });
+    connect(home, &QPushButton::clicked, this, [this] {
+        setLocation(QStringLiteral("mac:") + QStandardPaths::writableLocation(QStandardPaths::HomeLocation),
+                    QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+    });
+    auto* offlineButtons = new QHBoxLayout;
+    offlineButtons->addStretch();
+    offlineButtons->addWidget(retry);
+    offlineButtons->addWidget(home);
+    offlineButtons->addStretch();
+    auto* offlineLayout = new QVBoxLayout(m_offline);
+    offlineLayout->setContentsMargins(30, 20, 30, 20);
+    offlineLayout->setSpacing(10);
+    offlineLayout->addStretch();
+    offlineLayout->addWidget(m_offlineIcon);
+    offlineLayout->addWidget(offlineTitle);
+    offlineLayout->addWidget(m_offlineText);
+    offlineLayout->addSpacing(6);
+    offlineLayout->addLayout(offlineButtons);
+    offlineLayout->addStretch(2);
+
+    m_stack = new QStackedWidget(this);
+    m_stack->addWidget(m_view);
+    m_stack->addWidget(m_offline);
+
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     layout->addWidget(m_accent);
     layout->addLayout(top);
-    layout->addWidget(m_view, 1);
+    layout->addWidget(m_stack, 1);
     layout->addWidget(m_status);
+
+    // Notices a drive pulled out or a phone unplugged while it is open, and its return.
+    m_presence.setInterval(3000);
+    connect(&m_presence, &QTimer::timeout, this, &FilePanel::checkPresence);
+    m_presence.start();
 
     connect(m_view, &PanelView::openRequested, this, &FilePanel::openCurrent);
     connect(m_view, &QTreeView::doubleClicked, this, &FilePanel::openCurrent);
@@ -378,7 +433,15 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
         watcher->deleteLater();
         if (gen != m_gen)
             return;
+        if (!r.ok && !r.unavailable.isEmpty()) {
+            showUnavailable(dir, r.unavailable);
+            return;
+        }
         if (!r.ok) {
+            if (m_unavailable) {   // the device answers again, only this folder failed
+                m_unavailable = false;
+                m_stack->setCurrentWidget(m_view);
+            }
             if (m_dir.isEmpty())
                 m_path->setText(dir);
             m_status->setText(QStringLiteral("⚠︎ ") + r.error);
@@ -390,6 +453,10 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
         }
         m_dir = dir;
         m_path->setText(dir);
+        if (m_unavailable) {
+            m_unavailable = false;
+            m_stack->setCurrentWidget(m_view);
+        }
         QList<Entry> entries = r.entries;
         if (b->isLocal()) {
             const QString root = SizeIndex::localRootFor(dir);
@@ -426,9 +493,60 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
             r.ok = true;
         } catch (const FsError& e) {
             r.error = e.message();
+            r.unavailable = b->unavailableReason(dir);
         }
         return r;
     }));
+}
+
+void FilePanel::showUnavailable(const QString& dir, const QString& reason)
+{
+    if (!m_unavailable)
+        Log::warning(QStringLiteral("Устройство"), m_backend->title() + QStringLiteral(": ") + reason);
+    m_unavailable = true;
+    m_dir = dir;   // «Повторить» and the return of the device open it again
+    m_path->setText(dir);
+    m_model->setEntries({}, false);
+    m_offlineIcon->setPixmap(deviceIcon(m_backend->kind()).pixmap(64, 64, QIcon::Disabled));
+    m_offlineText->setText(reason);
+    m_stack->setCurrentWidget(m_offline);
+    m_status->setText(QStringLiteral("⚠︎ Устройство недоступно"));
+    emit locationChanged();
+}
+
+void FilePanel::checkPresence()
+{
+    if (!m_backend || m_dir.isEmpty() || m_presenceBusy)
+        return;
+    // Asking an FTP server costs a connection: only while waiting for it to come back.
+    const bool ftp = m_key.startsWith(QLatin1String("ftp:"));
+    const bool phone = m_key.startsWith(QLatin1String("adb:"));
+#ifdef Q_OS_WIN
+    const bool drive = m_backend->isLocal();
+#else
+    const bool drive = m_backend->isLocal() && m_dir.startsWith(QLatin1String("/Volumes/"));
+#endif
+    if (!(drive || phone || (ftp && m_unavailable)))
+        return;
+    m_presenceBusy = true;
+    const BackendPtr b = m_backend;
+    const QString dir = m_dir;
+    const quint64 gen = m_gen;
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [=, this] {
+        const QString reason = watcher->result();
+        watcher->deleteLater();
+        m_presenceBusy = false;
+        if (gen != m_gen || b != m_backend)
+            return;   // the panel went somewhere else meanwhile
+        if (!reason.isEmpty() && !m_unavailable) {
+            ++m_gen;   // a listing still on its way is out of date
+            showUnavailable(dir, reason);
+        } else if (reason.isEmpty() && m_unavailable) {
+            reload();
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([b, dir] { return b->unavailableReason(dir); }));
 }
 
 void FilePanel::reload(const QString& selectName)

@@ -9,6 +9,7 @@
 
 class FilePanel;
 class QAction;
+class QToolButton;
 class QLocalServer;
 
 class MainWindow : public QMainWindow {
@@ -64,6 +65,7 @@ private:
     FilePanel* m_left;
     FilePanel* m_right;
     FilePanel* m_active;
+    QToolButton* m_hiddenButton = nullptr;
     QAction* m_hiddenAction = nullptr;
     QAction* m_actOpen = nullptr;
     QAction* m_actView = nullptr;

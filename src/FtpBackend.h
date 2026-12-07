@@ -33,6 +33,7 @@ public:
     void removeDir(const QString& path) override;
     void removeRecursive(const QString& path) override;
     void rename(const QString& from, const QString& to) override;
+    QString unavailableReason(const QString& dir) override;
     void download(const QString& path, const QString& localFile, const Progress& cb,
                   bool append = false) override;
     void upload(const QString& localFile, const QString& path, const Progress& cb,

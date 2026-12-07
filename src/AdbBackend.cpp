@@ -119,6 +119,17 @@ void AdbBackend::removeFile(const QString& path) { shellChecked(QStringLiteral("
 void AdbBackend::removeDir(const QString& path) { shellChecked(QStringLiteral("rmdir ") + q(path)); }
 void AdbBackend::removeRecursive(const QString& path) { shellChecked(QStringLiteral("rm -rf ") + q(path), 600000); }
 
+QString AdbBackend::unavailableReason(const QString&)
+{
+    for (const Device& d : devices()) {
+        if (d.serial == m_serial)
+            return d.state == QLatin1String("device")
+                ? QString()
+                : QStringLiteral("Телефон не готов (%1). Разблокируйте его и разрешите доступ по USB.").arg(d.state);
+    }
+    return QStringLiteral("Телефон отключён. Подключите кабель и разрешите доступ на телефоне.");
+}
+
 void AdbBackend::rename(const QString& from, const QString& to)
 {
     shellChecked(QStringLiteral("mv ") + q(from) + QLatin1Char(' ') + q(to), 600000);
