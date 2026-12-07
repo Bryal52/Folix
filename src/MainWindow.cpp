@@ -6,6 +6,7 @@
 #include "ConnectionDialog.h"
 #include "Devices.h"
 #include "Dialogs.h"
+#include "DiskHealth.h"
 #include "SpaceAnalyzer.h"
 #include "Donate.h"
 #include "FilePanel.h"
@@ -163,6 +164,14 @@ MainWindow::MainWindow()
     space->setToolTip(QStringLiteral("Анализ места — что занимает диск"));
     connect(space, &QToolButton::clicked, this, &MainWindow::openSpaceAnalyzer);
     m_left->addToolWidget(space);
+    auto* health = new QToolButton;
+    health->setAutoRaise(true);
+    health->setFocusPolicy(Qt::NoFocus);
+    health->setIcon(DiskHealth::icon());
+    health->setIconSize(QSize(18, 18));
+    health->setToolTip(QStringLiteral("Износ диска — здоровье SSD и других дисков"));
+    connect(health, &QToolButton::clicked, this, [] { DiskHealth::open(); });
+    m_left->addToolWidget(health);
     m_hiddenButton = new QToolButton;
     m_hiddenButton->setAutoRaise(true);
     m_hiddenButton->setFocusPolicy(Qt::NoFocus);
@@ -325,6 +334,7 @@ void MainWindow::buildMenus()
     viewMenu->addSeparator();
     add(viewMenu, QStringLiteral("Анализ места…"), {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A)},
         [this] { openSpaceAnalyzer(); });
+    add(viewMenu, QStringLiteral("Износ диска…"), {}, [] { DiskHealth::open(); });
     add(viewMenu, QStringLiteral("Поменять панели местами"), {QKeySequence(Qt::CTRL | Qt::Key_U)},
         [this] { swapPanels(); });
 
