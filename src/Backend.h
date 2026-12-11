@@ -44,6 +44,8 @@ using SizeMap = QHash<QString, qint64>;
 using ScanProgress = std::function<void(qint64 files)>;
 
 QString joinPath(const QString& dir, const QString& name);
+// False for names that could leave the folder they are copied into ("a/b", NUL, "\\" on Windows).
+bool safeName(const QString& name);
 QString parentPath(const QString& path);
 QString baseName(const QString& path);
 

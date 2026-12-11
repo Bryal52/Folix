@@ -3,6 +3,7 @@
 #include "AdbBackend.h"
 #include "FileTypes.h"
 #include "LocalBackend.h"
+#include "SecureStore.h"
 
 #include <QDir>
 #include <QSettings>
@@ -164,8 +165,13 @@ void Devices::updateProfile(const FtpProfile& p)
     emit profilesChanged();
 }
 
+namespace {
+QString passwordKey(const QString& id) { return QStringLiteral("ftp-") + id; }
+} // namespace
+
 void Devices::removeProfile(const QString& id)
 {
+    SecureStore::remove(passwordKey(id));
     m_profiles.erase(std::remove_if(m_profiles.begin(), m_profiles.end(),
                                     [&](const FtpProfile& p) { return p.id == id; }),
                      m_profiles.end());
@@ -176,6 +182,7 @@ void Devices::removeProfile(const QString& id)
 
 void Devices::loadProfiles()
 {
+    bool migrate = false;
     QSettings s;
     const int n = s.beginReadArray(QStringLiteral("ftp"));
     for (int i = 0; i < n; ++i) {
@@ -187,16 +194,24 @@ void Devices::loadProfiles()
         p.host = s.value(QStringLiteral("host")).toString();
         p.port = s.value(QStringLiteral("port"), 21).toInt();
         p.user = s.value(QStringLiteral("user")).toString();
-        p.password = s.value(QStringLiteral("password")).toString();
+        p.password = QString::fromUtf8(SecureStore::load(passwordKey(p.id)));
+        const QString old = s.value(QStringLiteral("password")).toString();
+        if (p.password.isEmpty() && !old.isEmpty()) {
+            p.password = old;   // older versions kept it in plain text
+            migrate = true;
+        }
         if (!p.id.isEmpty())
             m_profiles.append(p);
     }
     s.endArray();
+    if (migrate)
+        saveProfiles();
 }
 
 void Devices::saveProfiles()
 {
     QSettings s;
+    s.remove(QStringLiteral("ftp"));   // also drops passwords left by older versions
     s.beginWriteArray(QStringLiteral("ftp"), int(m_profiles.size()));
     for (int i = 0; i < m_profiles.size(); ++i) {
         const FtpProfile& p = m_profiles[i];
@@ -207,7 +222,12 @@ void Devices::saveProfiles()
         s.setValue(QStringLiteral("host"), p.host);
         s.setValue(QStringLiteral("port"), p.port);
         s.setValue(QStringLiteral("user"), p.user);
-        s.setValue(QStringLiteral("password"), p.password);
+        // Passwords go to the encrypted store (key in the Keychain), never to the plist.
+        // If it can't be saved, it is kept in the plist as before rather than lost.
+        if (p.password.isEmpty())
+            SecureStore::remove(passwordKey(p.id));
+        else if (!SecureStore::save(passwordKey(p.id), p.password.toUtf8()))
+            s.setValue(QStringLiteral("password"), p.password);
     }
     s.endArray();
 }

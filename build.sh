@@ -13,7 +13,8 @@ cp -R build/Folix.app dist/
 # SVG icon engine is not used and its QtSvg dependency lives outside qtbase
 rm -rf dist/Folix.app/Contents/PlugIns/iconengines
 
-codesign --force --deep --sign - dist/Folix.app
+# Hardened runtime: macOS refuses DYLD_* injection, so other programs cant borrow Folix permissions
+codesign --force --deep --options runtime --entitlements Folix.entitlements --sign - dist/Folix.app
 rm -rf /Applications/Folix.app
 cp -R dist/Folix.app /Applications/
 xattr -dr com.apple.quarantine /Applications/Folix.app 2>/dev/null || true

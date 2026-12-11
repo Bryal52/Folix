@@ -101,7 +101,7 @@ QList<Entry> AdbBackend::list(const QString& dir)
             line.chop(1);
         const QString type = line.section(QLatin1Char('|'), 0, 0);
         const QString name = line.section(QLatin1Char('|'), 3);
-        if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String(".."))
+        if (name == QLatin1String(".") || name == QLatin1String("..") || !safeName(name))
             continue;
         Entry e;
         e.name = name;

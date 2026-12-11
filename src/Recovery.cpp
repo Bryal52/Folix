@@ -545,7 +545,10 @@ void RecoveryWindow::scan()
                                : QStringLiteral("Сканирую…"));
     updateButtons();
     updateCount();
-    start({QStringLiteral("scan"), m_device},
+    QStringList args{QStringLiteral("scan"), m_device};
+    if (m_asRoot)   // FolixRecover drops root once the disk is open
+        args << QStringLiteral("--owner") << QStringLiteral("%1:%2").arg(::getuid()).arg(::getgid());
+    start(args,
           QStringLiteral("Folix прочитает диск напрямую, чтобы найти удалённые файлы. Ничего на диск записано не будет."));
 }
 
@@ -632,7 +635,7 @@ void RecoveryWindow::restore()
                                : QStringLiteral("Восстанавливаю…"));
     updateButtons();
     QStringList args{QStringLiteral("restore"), m_device, spec, m_outDir};
-    if (m_asRoot)   // files written as root are handed back to the user
+    if (m_asRoot)   // FolixRecover drops root once the disk is open, files are written as the user
         args << QStringLiteral("--owner") << QStringLiteral("%1:%2").arg(::getuid()).arg(::getgid());
     start(args, QStringLiteral("Folix прочитает диск напрямую и скопирует найденные файлы в выбранную папку."));
 }

@@ -16,6 +16,7 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <grp.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/disk.h>
@@ -1204,6 +1205,19 @@ int main(int argc, char** argv)
     if (!dev.open(device, err)) {
         fail(errno == EACCES || errno == EPERM ? "perm" : "open", err);
         return 1;
+    }
+    // Only opening the raw disk needs root. Everything else (parsing what is on the disk,
+    // creating folders and files) runs as the user, so a crafted disk or a swapped folder
+    // can't make root write anywhere.
+    if (::geteuid() == 0) {
+        if (g_uid == uid_t(-1) || g_uid == 0) {
+            fail("owner");
+            return 1;
+        }
+        if (::setgroups(1, &g_gid) != 0 || ::setgid(g_gid) != 0 || ::setuid(g_uid) != 0 || ::setuid(0) == 0) {
+            fail("privileges", std::strerror(errno));
+            return 1;
+        }
     }
     Volume* vol = openVolume(dev);
     if (!vol) {

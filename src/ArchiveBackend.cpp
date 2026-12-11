@@ -121,6 +121,8 @@ QList<Entry> ArchiveBackend::list(const QString& dir)
         const QString rest = item.path.mid(prefix.size());
         const qsizetype slash = rest.indexOf(QLatin1Char('/'));
         const QString name = (slash < 0 ? rest : rest.left(slash)).normalized(QString::NormalizationForm_C);
+        if (name == QLatin1String(".") || name == QLatin1String("..") || !safeName(name))
+            continue;   // "../x" inside an archive must not show up as a way out of the folder
         auto it = found.find(name);
         if (it == found.end()) {
             Entry e;

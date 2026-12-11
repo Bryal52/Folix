@@ -13,6 +13,10 @@
 
 int main(int argc, char* argv[])
 {
+    // Plugins only from the app itself: a launcher setting these could slip code into Folix
+    // (and with it Full Disk Access).
+    for (const char* var : {"QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML2_IMPORT_PATH", "QML_IMPORT_PATH"})
+        qunsetenv(var);
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     QApplication app(argc, argv);

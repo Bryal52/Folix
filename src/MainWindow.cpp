@@ -1330,6 +1330,7 @@ void MainWindow::startLocalServer()
 {
     // FolixAgent sends "open\t<path>" here when a drive is connected.
     m_server = new QLocalServer(this);
+    m_server->setSocketOptions(QLocalServer::UserAccessOption);   // other users can't talk to it
     QLocalServer::removeServer(AutoOpen::socketPath());
     if (!m_server->listen(AutoOpen::socketPath()))
         return;

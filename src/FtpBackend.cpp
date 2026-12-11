@@ -318,8 +318,8 @@ QList<Entry> FtpBackend::parseListing(const QByteArray& data)
         Entry e;
         if (!parseUnixLine(line, e) && !parseDosLine(line, e))
             continue;
-        if (e.name == QLatin1String(".") || e.name == QLatin1String(".."))
-            continue;
+        if (e.name == QLatin1String(".") || e.name == QLatin1String("..") || !safeName(e.name))
+            continue;   // a server could send "../x" to write outside the target folder
         result.append(e);
     }
     return result;

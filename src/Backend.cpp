@@ -11,6 +11,17 @@ static bool isDriveName(const QString& s)
 }
 #endif
 
+bool safeName(const QString& name)
+{
+    if (name.isEmpty() || name.contains(QLatin1Char('/')) || name.contains(QChar(0)))
+        return false;
+#ifdef Q_OS_WIN
+    if (name.contains(QLatin1Char('\\')) || name.contains(QLatin1Char(':')))
+        return false;
+#endif
+    return true;
+}
+
 QString joinPath(const QString& dir, const QString& name)
 {
 #ifdef Q_OS_WIN
