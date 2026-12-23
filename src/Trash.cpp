@@ -1,4 +1,5 @@
 #include "Trash.h"
+#include "LocalBackend.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -14,6 +15,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QStorageInfo>
+#include <QUuid>
 #include <QtEndian>
 
 #include <algorithm>
@@ -41,6 +43,9 @@ namespace {
 // ---- Folix's own records: what it moved to the Trash, from where and when ----------------------
 // One JSON object per line, appended on every move (cheap even for thousands of files);
 // compacted when the Trash is listed.
+
+// Items on their way out carry this name and wait for eraseSetAside().
+const QLatin1String kSetAside(".folix-deleting-");
 
 struct Record {
     QString trash;
@@ -148,16 +153,7 @@ QHash<QString, Record> loadAndPrune()
 
 qint64 treeSize(const QString& dir)
 {
-    qint64 total = 0;
-    QDirIterator it(dir, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
-                    QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        it.next();
-        const QFileInfo fi = it.fileInfo();
-        if (fi.isFile() && !fi.isSymLink())
-            total += fi.size();
-    }
-    return total;
+    return LocalBackend().dirSize(dir, nullptr);
 }
 
 QString withoutTrailingSlash(QString p)
@@ -254,7 +250,8 @@ void listMac(Listing& out)
         const auto infos = QDir(t.path).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
         for (const QFileInfo& fi : infos) {
             const QString name = fi.fileName();
-            if (name == QLatin1String(".DS_Store") || name == QLatin1String(".localized"))
+            if (name == QLatin1String(".DS_Store") || name == QLatin1String(".localized")
+                || name.startsWith(kSetAside))
                 continue;
             Item item;
             fillCommon(item, fi);
@@ -580,6 +577,145 @@ bool removeForever(const Item& item, QString* error)
     forget(item.path);
     return true;
 }
+
+#ifdef Q_OS_MACOS
+
+namespace {
+
+struct Leaving {
+    QString path;       // the hidden name
+    QString original;   // where it lay in the Trash
+};
+
+QString leavingFile() { return storeFile() + QStringLiteral(".erase"); }
+
+QMutex& leavingMutex()
+{
+    static QMutex m;
+    return m;
+}
+
+QList<Leaving> readLeaving()
+{
+    QList<Leaving> out;
+    QFile f(leavingFile());
+    if (!f.open(QIODevice::ReadOnly))
+        return out;
+    while (!f.atEnd()) {
+        const QJsonObject o = QJsonDocument::fromJson(f.readLine()).object();
+        const Leaving l{o.value(QLatin1String("path")).toString(), o.value(QLatin1String("original")).toString()};
+        // Only what setAside() itself could have written: never delete anything else.
+        const QFileInfo fi(l.path);
+        if (fi.fileName().startsWith(kSetAside) && l.path.contains(QLatin1String("/.Trash"))
+            && QDir::cleanPath(l.path) == l.path && fi.path() == QFileInfo(l.original).path())
+            out.append(l);
+    }
+    return out;
+}
+
+bool writeLeaving(const QList<Leaving>& list)
+{
+    if (list.isEmpty())
+        return !QFile::exists(leavingFile()) || QFile::remove(leavingFile());
+    QDir().mkpath(QFileInfo(leavingFile()).absolutePath());
+    QSaveFile f(leavingFile());
+    if (!f.open(QIODevice::WriteOnly))
+        return false;
+    for (const Leaving& l : list)
+        f.write(QJsonDocument(QJsonObject{{QStringLiteral("path"), l.path}, {QStringLiteral("original"), l.original}})
+                    .toJson(QJsonDocument::Compact) + '\n');
+    return f.commit();
+}
+
+} // namespace
+
+QStringList setAside(const QList<Item>& items)
+{
+    QStringList errors;
+    QList<Item> direct;
+    {
+        QMutexLocker lock(&leavingMutex());
+        QList<Leaving> list = readLeaving();
+        const qsizetype before = list.size();
+        for (const Item& item : items)
+            list.append({QFileInfo(item.path).path() + QLatin1Char('/') + kSetAside
+                             + QUuid::createUuid().toString(QUuid::WithoutBraces), item.path});
+        // Written down first: a crash in between leaves nothing behind that nobody knows about.
+        const bool noted = writeLeaving(list);
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            const Leaving& l = list[before + i];
+            if (!noted || ::rename(QFile::encodeName(l.original).constData(), QFile::encodeName(l.path).constData()) != 0)
+                direct.append(items[i]);
+        }
+    }
+    for (const Item& item : std::as_const(direct)) {
+        QString error;
+        if (!removeForever(item, &error))
+            errors << error;
+    }
+    return errors;
+}
+
+QStringList eraseSetAside()
+{
+    static QMutex running;   // one at a time; the next one takes what has come since
+    QMutexLocker one(&running);
+    QList<Leaving> list;
+    {
+        QMutexLocker lock(&leavingMutex());
+        list = readLeaving();
+    }
+    QStringList errors;
+    QSet<QString> finished;
+    for (const Leaving& l : std::as_const(list)) {
+        if (!QFileInfo(l.path).dir().exists())
+            continue;   // its disk is not connected: next time
+        finished.insert(l.path);
+        if (!present(l.path)) {
+            if (!present(l.original))
+                forget(l.original);
+            continue;
+        }
+        QString reason;
+        try {
+            LocalBackend().removeRecursive(l.path);
+        } catch (const FsError& e) {
+            reason = e.message();
+        }
+        if (!present(l.path)) {
+            if (!present(l.original))
+                forget(l.original);
+            continue;
+        }
+        // What is left goes back where the user can see it.
+        const QString back = present(l.original) ? freeName(l.original, QFileInfo(l.path).isDir()) : l.original;
+        ::rename(QFile::encodeName(l.path).constData(), QFile::encodeName(back).constData());
+        errors << QStringLiteral("Не удалось удалить «%1»").arg(QFileInfo(l.original).fileName())
+                + (reason.isEmpty() ? QString() : QStringLiteral(" (") + reason.replace(l.path, l.original) + QLatin1Char(')'));
+    }
+    QMutexLocker lock(&leavingMutex());
+    QList<Leaving> rest = readLeaving();
+    rest.removeIf([&](const Leaving& l) { return finished.contains(l.path); });
+    writeLeaving(rest);
+    return errors;
+}
+
+#else
+
+QStringList setAside(const QList<Item>& items)
+{
+    QStringList errors;
+    for (const Item& item : items) {
+        QString error;
+        if (!removeForever(item, &error))
+            errors << error;
+    }
+    return errors;
+}
+
+QStringList eraseSetAside() { return {}; }
+
+#endif
 
 QString freeName(const QString& path, bool isDir)
 {

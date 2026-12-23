@@ -5,6 +5,7 @@
 #include "SizeIndex.h"
 #include "Tools.h"
 
+#include <QApplication>
 #include <QFileInfo>
 #include <QDateTime>
 #include <QAction>
@@ -219,6 +220,9 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
     m_reveal = new QPushButton(QStringLiteral("Показать в ") + Platform::fileManagerName(), this);
     m_reveal->setVisible(b->isLocal());
     m_rescan = new QPushButton(QStringLiteral("Пересканировать"), this);
+#ifdef Q_OS_MACOS
+    m_rescan->setToolTip(QStringLiteral("Перечитать то, что изменилось. С клавишей ⌥ — просканировать всё заново"));
+#endif
     m_copy = new QPushButton(QStringLiteral("Копировать путь"), this);
     for (QPushButton* btn : {m_up, m_open, m_reveal, m_rescan, m_copy}) {
         btn->setAutoDefault(false);
@@ -265,7 +269,9 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
         const QString path = selectedPath();
         Platform::reveal(path == appsView() ? QStringLiteral("/Applications") : path);
     });
-    connect(m_rescan, &QPushButton::clicked, this, [this] { start(true); });
+    connect(m_rescan, &QPushButton::clicked, this, [this] {
+        start(QApplication::keyboardModifiers() & Qt::AltModifier);
+    });
     connect(m_copy, &QPushButton::clicked, this, &SpaceAnalyzer::copyPath);
 
     // ⌘C and the right-click menu on the list
@@ -335,7 +341,7 @@ SpaceAnalyzer::SpaceAnalyzer(const BackendPtr& b, const QString& root, OpenInPan
 void SpaceAnalyzer::start(bool force)
 {
     SizeIndex& index = SizeIndex::instance();
-    // Normally only what changed since the last scan is read again; "Пересканировать" does it all.
+    // Only what changed since the last scan is read again; "Пересканировать" with ⌥ reads it all.
     if (force)
         index.ensure(m_backend, m_root, true);
     else

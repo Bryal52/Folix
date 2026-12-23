@@ -187,6 +187,51 @@ int main(int argc, char** argv)
         }
     }
 
+#ifdef Q_OS_MACOS
+    {   // Deleting for good in two steps, in a make-believe Trash
+        const QString t = tmp.path() + QStringLiteral("/.Trash");
+        const QString note = Trash::storeFile() + QStringLiteral(".erase");
+        auto item = [&](const QString& name, bool dir) {
+            Trash::Item i;
+            i.path = t + QLatin1Char('/') + name;
+            i.name = name;
+            i.isDir = dir;
+            return i;
+        };
+        auto waiting = [&] { return QDir(t).entryList({QStringLiteral(".folix-deleting-*")}, QDir::AllEntries | QDir::Hidden).size(); };
+        for (int k = 0; k < 500; ++k)
+            write(t + QStringLiteral("/big/d%1/f%2").arg(k % 20).arg(k), "x");
+        write(t + QStringLiteral("/one.txt"), "x");
+        write(t + QStringLiteral("/stays.txt"), "x");
+        write(tmp.path() + QStringLiteral("/outside/precious"), "x");
+        QFile::link(tmp.path() + QStringLiteral("/outside"), t + QStringLiteral("/big/link"));
+        CHECK(Trash::setAside({item(QStringLiteral("big"), true), item(QStringLiteral("one.txt"), false)}).isEmpty()
+                  && waiting() == 2 && !QFileInfo::exists(t + QStringLiteral("/big")), "gone from the Trash at once");
+        // As after a crash: nothing but the note tells what is left to do.
+        CHECK(Trash::eraseSetAside().isEmpty() && waiting() == 0 && !QFileInfo::exists(note), "really deleted afterwards");
+        CHECK(QFileInfo::exists(t + QStringLiteral("/stays.txt"))
+                  && QFileInfo::exists(tmp.path() + QStringLiteral("/outside/precious")), "nothing else is touched");
+
+        write(t + QStringLiteral("/locked/in/file"), "x");
+        QFile::setPermissions(t + QStringLiteral("/locked/in"), QFile::ReadOwner | QFile::ExeOwner);
+        Trash::setAside({item(QStringLiteral("locked"), true)});
+        const QStringList errors = Trash::eraseSetAside();
+        CHECK(errors.size() == 1 && errors.first().contains(QStringLiteral("locked"))
+                  && QFileInfo::exists(t + QStringLiteral("/locked/in/file")) && waiting() == 0,
+              "what cannot be deleted comes back and is reported");
+        QFile::setPermissions(t + QStringLiteral("/locked/in"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        // A damaged note must never delete anything else.
+        const QString victim = tmp.path() + QStringLiteral("/outside");
+        write(note, "{\"path\":\"" + victim.toUtf8() + "\",\"original\":\"" + t.toUtf8() + "/x\"}\n{\"path\":\"" + t.toUtf8()
+                        + "/stays.txt\",\"original\":\"" + t.toUtf8() + "/y\"}\n");
+        Trash::eraseSetAside();
+        CHECK(QFileInfo::exists(victim + QStringLiteral("/precious")) && QFileInfo::exists(t + QStringLiteral("/stays.txt")),
+              "a damaged note deletes nothing");
+        QFile::remove(note);
+    }
+#endif
+
     tmp.removeRecursively();
     QFile::remove(Trash::storeFile());
     QDir().rmdir(QFileInfo(Trash::storeFile()).absolutePath());

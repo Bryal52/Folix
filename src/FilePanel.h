@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Backend.h"
+#include "FileModel.h"
 
 #include <QComboBox>
 #include <QTimer>
@@ -113,6 +114,7 @@ private:
     QString m_key;
     QString m_dir;
     quint64 m_gen = 0;
+    void showItems(const FileItems& items, const QString& dir, const QString& selectName, bool keepView);
     quint64 m_loadingGen = 0;   // the listing still on its way, 0 when none is
     qint64 m_free = -1;
     std::shared_ptr<std::atomic_bool> m_sizeCancel;

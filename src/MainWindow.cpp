@@ -339,6 +339,7 @@ MainWindow::MainWindow()
     if (!Tools::adb().isEmpty())
         QProcess::startDetached(Tools::adb(), {QStringLiteral("start-server")});
     Devices::instance().lookForPhones();
+    QTimer::singleShot(5000, this, [] { TrashWindow::eraseInBackground(); });   // left over from the last session
 }
 
 void MainWindow::buildMenus()

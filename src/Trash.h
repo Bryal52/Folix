@@ -40,6 +40,13 @@ QString storeFile();
 bool restore(const Item& item, const QString& target, QString* error);
 bool removeForever(const Item& item, QString* error);
 
+// Deleting for good without waiting (macOS): the items leave the Trash at once under a hidden name and
+// eraseSetAside() deletes them afterwards. What a quit or a crash interrupts is finished by the next
+// eraseSetAside(). An item that cannot be deleted goes back to the Trash under its own name.
+// Both return what went wrong. Elsewhere setAside() simply deletes.
+QStringList setAside(const QList<Item>& items);
+QStringList eraseSetAside();
+
 // "name (2).ext" — the first name that is free in the same folder.
 QString freeName(const QString& path, bool isDir = false);
 

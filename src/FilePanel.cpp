@@ -20,6 +20,7 @@
 #include <QDateTime>
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QCache>
 #include <QCursor>
 #include <QDrag>
 #include <QFileInfo>
@@ -34,6 +35,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QScrollBar>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStyle>
@@ -50,8 +52,26 @@ struct ListResult {
     bool ok = false;
     QString error;
     QString unavailable;   // the device itself is gone
-    std::shared_ptr<FileItems> items;   // ready to show
+    std::shared_ptr<const FileItems> items;   // ready to show
+    bool same = false;                        // nothing new since the folder was last open
 };
+
+// Folders seen lately, both panels together: opened again they are there at once, while the disk or
+// the device is asked what has changed.
+QCache<QString, std::shared_ptr<const FileItems>>& seenFolders()
+{
+    static QCache<QString, std::shared_ptr<const FileItems>> cache(100000);   // files in total, about 30 MB
+    return cache;
+}
+
+bool sameItems(const FileItems& a, const FileItems& b)
+{
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const FileItem& x, const FileItem& y) {
+        const Entry &e = x.entry, &f = y.entry;
+        return x.modified == y.modified && e.size == f.size && e.isDir == f.isDir && e.hidden == f.hidden
+            && e.name == f.name && e.parts == f.parts;
+    });
+}
 
 } // namespace
 
@@ -448,13 +468,34 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
             m_status->setText(QStringLiteral("Загрузка…"));
     });
 
+    // An archive is in memory anyway; the open folder keeps what it shows until the new list is here.
+    const QString key = b->id() + QLatin1Char('\n') + dir;
+    const QString previous = m_dir;
+    std::shared_ptr<const FileItems> seen;
+    if (b->kind() != DeviceKind::Archive && dir != m_dir && !m_unavailable) {
+        if (const auto* known = seenFolders().object(key))
+            seen = *known;
+    }
+    if (seen) {
+        // Not right here: this may be the view's own mouse or key event.
+        QTimer::singleShot(0, this, [=, this] {
+            if (m_loadingGen == gen)
+                showItems(*seen, dir, selectName, false);
+        });
+    }
+
     auto* watcher = new QFutureWatcher<ListResult>(this);
     connect(watcher, &QFutureWatcher<ListResult>::finished, this, [=, this] {
         const ListResult r = watcher->result();
         watcher->deleteLater();
+        if (r.ok && b->kind() != DeviceKind::Archive)
+            seenFolders().insert(key, new std::shared_ptr<const FileItems>(r.items), qsizetype(r.items->size()) + 1);
+        else
+            seenFolders().remove(key);
         if (gen != m_gen)
             return;
         m_loadingGen = 0;
+        const bool shown = seen && m_dir == dir;
         if (!r.ok && !r.unavailable.isEmpty()) {
             showUnavailable(dir, r.unavailable);
             return;
@@ -469,50 +510,30 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
             m_status->setText(QStringLiteral("⚠︎ ") + r.error);
             if (!interactive)
                 Log::warning(QStringLiteral("Папка"), dir + QStringLiteral(": ") + r.error);
+            if (shown && !previous.isEmpty()) {   // gone since: back to where the user was
+                navigate(previous, {}, false);
+            } else if (shown) {
+                m_model->clear();
+                m_dir.clear();
+            }
             if (interactive)
                 Dialogs::error(window(), QStringLiteral("Не удалось открыть папку"), r.error);
             return;
         }
-        m_dir = dir;
-        m_path->setText(dir);
-        if (m_unavailable) {
-            m_unavailable = false;
-            m_stack->setCurrentWidget(m_view);
+        if (shown && r.same) {
+            updateStatus();
+            return;
         }
-        if (b->isLocal()) {
-            const QString root = SizeIndex::localRootFor(dir);
-            if (!root.isEmpty())
-                SizeIndex::instance().ensure(b, root);   // home folder or an external drive
-        } else if (b->kind() != DeviceKind::Archive) {
-            SizeIndex::instance().ensure(b);   // rescans if the data is older than a day
-        }
-        for (FileItem& i : *r.items) {
-            if (i.entry.isDir) {
-                if (const qint64 size = indexSize(i.entry.name); size != -1)
-                    i.entry.size = size;
-            }
-        }
-        m_model->setLocalDir(b->isLocal() ? dir : QString());
-        // ".." also at an archive's top level: it leads back to the folder with the archive.
-        m_model->setItems(std::move(*r.items), dir != QLatin1String("/") || b->kind() == DeviceKind::Archive);
-        if (m_model->rowCount() > 0) {
-            int row = selectName.isEmpty() ? -1 : m_model->rowOfName(selectName);
-            if (row < 0)
-                row = 0;
-            const QModelIndex idx = m_model->index(row, 0);
-            m_view->setCurrentIndex(idx);
-            m_view->scrollTo(idx);
-        }
-        updateFreeSpace();
-        updateStatus();
-        emit locationChanged();
+        showItems(*r.items, dir, selectName, shown);
     });
-    watcher->setFuture(QtConcurrent::run([b, dir] {
+    watcher->setFuture(QtConcurrent::run([b, dir, seen] {
         ListResult r;
         try {
             QList<Entry> entries = b->list(dir);
             groupSplitParts(entries);
-            r.items = std::make_shared<FileItems>(FileModel::prepare(entries));
+            const auto items = std::make_shared<const FileItems>(FileModel::prepare(entries));
+            r.same = seen && sameItems(*seen, *items);
+            r.items = items;
             r.ok = true;
         } catch (const FsError& e) {
             r.error = e.message();
@@ -520,6 +541,69 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
         }
         return r;
     }));
+}
+
+// keepView: the folder is on screen already and only something in it has changed.
+void FilePanel::showItems(const FileItems& list, const QString& dir, const QString& selectName, bool keepView)
+{
+    const BackendPtr b = m_backend;
+    QString current = selectName;
+    QSet<QString> selected;
+    const int scroll = m_view->verticalScrollBar()->value();
+    if (keepView) {
+        if (hasCurrent())
+            current = currentEntry().name;
+        for (const QModelIndex& idx : m_view->selectionModel()->selectedRows())
+            selected.insert(m_model->entryAt(idx.row()).name);
+        if (!selectName.isEmpty() && m_model->rowOfName(selectName) < 0) {
+            current = selectName;   // asked for, but too new to have been remembered
+            selected = {selectName};
+        }
+    }
+    FileItems items = list;
+    m_dir = dir;
+    m_path->setText(dir);
+    if (m_unavailable) {
+        m_unavailable = false;
+        m_stack->setCurrentWidget(m_view);
+    }
+    if (b->isLocal()) {
+        const QString root = SizeIndex::localRootFor(dir);
+        if (!root.isEmpty())
+            SizeIndex::instance().ensure(b, root);   // home folder or an external drive
+    } else if (b->kind() != DeviceKind::Archive) {
+        SizeIndex::instance().ensure(b);   // rescans if the data is older than a day
+    }
+    for (FileItem& i : items) {
+        if (i.entry.isDir) {
+            if (const qint64 size = indexSize(i.entry.name); size != -1)
+                i.entry.size = size;
+        }
+    }
+    m_model->setLocalDir(b->isLocal() ? dir : QString());
+    // ".." also at an archive's top level: it leads back to the folder with the archive.
+    m_model->setItems(std::move(items), dir != QLatin1String("/") || b->kind() == DeviceKind::Archive);
+    if (m_model->rowCount() > 0) {
+        int row = current.isEmpty() ? -1 : m_model->rowOfName(current);
+        if (row < 0)
+            row = 0;
+        const QModelIndex idx = m_model->index(row, 0);
+        m_view->setCurrentIndex(idx);
+        if (keepView) {
+            m_view->verticalScrollBar()->setValue(scroll);
+            QItemSelection again;
+            for (int i = 0; i < m_model->rowCount(); ++i) {
+                if (selected.contains(m_model->entryAt(i).name))
+                    again.select(m_model->index(i, 0), m_model->index(i, 0));
+            }
+            m_view->selectionModel()->select(again, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        } else {
+            m_view->scrollTo(idx);
+        }
+    }
+    updateFreeSpace();
+    updateStatus();
+    emit locationChanged();
 }
 
 void FilePanel::showUnavailable(const QString& dir, const QString& reason)

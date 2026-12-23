@@ -19,6 +19,7 @@ class TrashWindow : public QWidget {
 public:
     using OpenInPanel = std::function<void(const QString& dir, const QString& selectName)>;
     static void open(OpenInPanel openInPanel);
+    static void eraseInBackground();   // also finishes what the last session left
 
 private:
     explicit TrashWindow(OpenInPanel openInPanel);

@@ -3,9 +3,11 @@
 #include "Dialogs.h"
 #include "FileTypes.h"
 #include "FullDiskAccess.h"
+#include "Log.h"
 #include "Tools.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -21,6 +23,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QSet>
+#include <QThreadPool>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QtConcurrent>
@@ -439,16 +442,32 @@ void TrashWindow::removeItems(const QList<Trash::Item>& items, const QString& do
                            errors.size() > 1 ? errors : QStringList());
         m_lastAction = doneText.arg(count - errors.size());
         reload();
+        eraseInBackground();
     });
     watcher->setFuture(QtConcurrent::run([items]() {
-        QStringList errors;
-        for (const Trash::Item& item : items) {
-            QString error;
-            if (!Trash::removeForever(item, &error))
-                errors << error;
-        }
-        return errors;
+        return Trash::setAside(items);
     }));
+}
+
+// The window is free again already; the disk space follows as the files are really deleted.
+void TrashWindow::eraseInBackground()
+{
+    static QThreadPool* pool = new QThreadPool;   // never deleted: quitting does not wait, the next start goes on
+    pool->setMaxThreadCount(1);
+    pool->start([] {
+        const QStringList errors = Trash::eraseSetAside();
+        if (errors.isEmpty())
+            return;
+        for (const QString& e : errors)
+            Log::warning(QStringLiteral("Корзина"), e);
+        QMetaObject::invokeMethod(qApp, [errors] {
+            if (!g_window)
+                return;
+            g_window->reload();
+            Dialogs::error(g_window, QStringLiteral("Не всё удалось удалить"), errors.first(),
+                           errors.size() > 1 ? errors : QStringList());
+        }, Qt::QueuedConnection);
+    });
 }
 
 void TrashWindow::showInPanel()
