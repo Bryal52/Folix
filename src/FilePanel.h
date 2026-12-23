@@ -102,7 +102,8 @@ private:
     void updateFreeSpace();
     void calcSizes(const QList<Entry>& dirs);
     void showHover();
-    QHash<QString, qint64> indexSizes(const QList<Entry>& entries) const;
+    qint64 indexSize(const QString& name) const;
+    QHash<QString, qint64> indexSizes() const;
     void hideHover();
     void applyTint();
     void showUnavailable(const QString& dir, const QString& reason);
@@ -112,6 +113,7 @@ private:
     QString m_key;
     QString m_dir;
     quint64 m_gen = 0;
+    quint64 m_loadingGen = 0;   // the listing still on its way, 0 when none is
     qint64 m_free = -1;
     std::shared_ptr<std::atomic_bool> m_sizeCancel;
 

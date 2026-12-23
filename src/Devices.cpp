@@ -6,10 +6,12 @@
 #include "SecureStore.h"
 
 #include <QDir>
+#include <QFutureWatcher>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QUuid>
+#include <QtConcurrent>
 
 Devices& Devices::instance()
 {
@@ -64,7 +66,7 @@ QList<DeviceChoice> Devices::choices()
     }
 
     bool first = true;
-    for (const auto& d : AdbBackend::devices()) {
+    for (const auto& d : std::as_const(m_phones)) {
         DeviceChoice c;
         c.key = QStringLiteral("adb:") + d.serial;
         c.icon = deviceIcon(DeviceKind::Android);
@@ -73,7 +75,6 @@ QList<DeviceChoice> Devices::choices()
         const QString name = d.model.isEmpty() ? d.serial : d.model;
         if (d.state == QLatin1String("device")) {
             c.label = name + QStringLiteral(" (USB)");
-            m_adbModels.insert(d.serial, d.model);
         } else if (d.state == QLatin1String("unauthorized")) {
             c.label = name + QStringLiteral(" — разрешите отладку");
             c.usable = false;
@@ -103,6 +104,28 @@ QList<DeviceChoice> Devices::choices()
     out.append({QStringLiteral("action:new"), QStringLiteral("Новое FTP-подключение…"),
                 placeIcon(QStringLiteral("add")), true});
     return out;
+}
+
+void Devices::lookForPhones()
+{
+    if (m_lookingForPhones)
+        return;
+    m_lookingForPhones = true;
+    auto* watcher = new QFutureWatcher<QList<AdbBackend::Device>>(this);
+    connect(watcher, &QFutureWatcher<QList<AdbBackend::Device>>::finished, this, [this, watcher] {
+        const QList<AdbBackend::Device> found = watcher->result();
+        watcher->deleteLater();
+        m_lookingForPhones = false;
+        if (found == m_phones)
+            return;
+        m_phones = found;
+        for (const AdbBackend::Device& d : found) {
+            if (d.state == QLatin1String("device"))
+                m_adbModels.insert(d.serial, d.model);
+        }
+        emit phonesChanged();
+    });
+    watcher->setFuture(QtConcurrent::run([] { return AdbBackend::devices(); }));
 }
 
 BackendPtr Devices::backend(const QString& key)

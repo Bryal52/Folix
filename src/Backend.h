@@ -19,8 +19,10 @@ struct Entry {
     bool isDir = false;
     bool hidden = false;
     bool isLink = false;
+    bool leadsAway = false;     // on the Mac: a link, or another disk mounted here
     qint64 size = -1;           // folders: -1 until counted, -2 while counting
     QDateTime mtime;
+    qint64 mtimeMs = -1;        // the same moment, if already at hand: asking QDateTime for it is slow
     QStringList parts;          // PS3 split file (name.66600, name.66601, ...)
     QList<qint64> partSizes;
 };

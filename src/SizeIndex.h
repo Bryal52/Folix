@@ -45,7 +45,7 @@ public:
     static QString localRootFor(const QString& path);
     void shutdown();
     // Called by the file system watcher with folders whose contents changed.
-    void onFsEvents(const QStringList& dirs);
+    void onFsEvents(const QStringList& dirs, const QStringList& deep);
 
 signals:
     void changed(const QString& backendId);    // sizes changed
@@ -57,6 +57,7 @@ private:
         BackendPtr backend;
         QString dir;
         QStringList changed;
+        bool deep = false;       // everything inside as well
     };
     struct Device;
 
@@ -67,6 +68,7 @@ private:
     void catchUp(const std::shared_ptr<Device>& d);
     static bool canCatchUp(const Device& d);
     void runNextRefresh(const std::shared_ptr<Device>& d);
+    void shareWithInner(const std::shared_ptr<Device>& d, const SizeMap& sizes);
     void save(const std::shared_ptr<Device>& d);
     void saveSoon(const std::shared_ptr<Device>& d);
     void watch(const std::shared_ptr<Device>& d);
@@ -75,7 +77,9 @@ private:
 
     QHash<QString, std::shared_ptr<Device>> m_devices;   // key: backendId|root
     QThreadPool* m_pool;
+    QThreadPool* m_writer = nullptr;
     QTimer m_progressTimer;
     QTimer m_fsTimer;
     QSet<QString> m_fsPending;
+    QSet<QString> m_fsDeep;
 };

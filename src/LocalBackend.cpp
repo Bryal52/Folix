@@ -262,6 +262,190 @@ void copyWhole(const QString& from, const QString& to, const Progress& cb)
 
 } // namespace
 
+#ifdef Q_OS_MACOS
+namespace {
+
+// What getattrlistbulk() tells about one item of a folder, without a separate stat() for each.
+struct BulkEntry {
+    const char* name = nullptr;
+    fsobj_type_t type = VNON;
+    uint32_t flags = 0;
+    timespec modified{};
+    off_t size = 0;
+    bool mountPoint = false;
+};
+
+enum class BulkSize { OnDisk, Logical };
+
+// Calls fn(const BulkEntry&) for everything directly in an open folder. False if reading failed.
+template <typename Fn>
+bool readBulk(int fd, std::vector<char>& buf, BulkSize sizes, bool details, Fn&& fn)
+{
+    attrlist al{};
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE;
+    if (details)
+        al.commonattr |= ATTR_CMN_MODTIME | ATTR_CMN_FLAGS;
+    al.dirattr = ATTR_DIR_MOUNTSTATUS;
+    // space on disk: sparse files (VM disks) count as they really are
+    al.fileattr = sizes == BulkSize::OnDisk ? ATTR_FILE_ALLOCSIZE : ATTR_FILE_DATALENGTH;
+
+    int count;
+    while ((count = getattrlistbulk(fd, &al, buf.data(), buf.size(), 0)) > 0) {
+        const char* entry = buf.data();
+        for (int i = 0; i < count; ++i) {
+            const char* field = entry;
+            auto take = [&field](auto& value) {
+                std::memcpy(&value, field, sizeof(value));
+                field += sizeof(value);
+            };
+            uint32_t length;
+            take(length);
+            attribute_set_t returned;
+            take(returned);
+            uint32_t error = 0;
+            if (returned.commonattr & ATTR_CMN_ERROR)
+                take(error);
+            BulkEntry e;
+            if (returned.commonattr & ATTR_CMN_NAME) {
+                const char* at = field;
+                attrreference_t ref;
+                take(ref);
+                e.name = at + ref.attr_dataoffset;
+            }
+            if (returned.commonattr & ATTR_CMN_OBJTYPE)
+                take(e.type);
+            if (returned.commonattr & ATTR_CMN_MODTIME)
+                take(e.modified);
+            if (returned.commonattr & ATTR_CMN_FLAGS)
+                take(e.flags);
+            if (returned.dirattr & ATTR_DIR_MOUNTSTATUS) {
+                uint32_t status;
+                take(status);
+                e.mountPoint = status & DIR_MNTSTATUS_MNTPOINT;
+            }
+            if (returned.fileattr & al.fileattr)
+                take(e.size);
+            if (!error && e.name)
+                fn(e);
+            entry += length;
+        }
+    }
+    return count == 0;
+}
+
+// Bytes of the files directly in an open folder, and the names of its subfolders.
+// Mount points are left out: other disks (Xcode's simulator runtimes under /private/var/run, disk
+// images, devices) are not space on this one. The Data volume is reached through firmlinks, which
+// are not mount points, so it is still counted.
+qint64 readEntries(int fd, std::vector<char>& buf, qint64* files, std::vector<QByteArray>* subdirs,
+                   BulkSize sizes = BulkSize::OnDisk)
+{
+    qint64 sum = 0;
+    readBulk(fd, buf, sizes, false, [&](const BulkEntry& e) {
+        if (e.type == VREG) {
+            sum += e.size;
+            ++*files;
+        } else if (e.type == VDIR && !e.mountPoint) {
+            subdirs->emplace_back(e.name);
+        }
+    });
+    return sum;
+}
+
+// Paths come back NFC like the rest of Qt; plain ASCII (most of them) skips the normalisation.
+QString decodePath(const char* bytes, qsizetype size)
+{
+    for (qsizetype i = 0; i < size; ++i) {
+        if (static_cast<unsigned char>(bytes[i]) >= 0x80)
+            return QFile::decodeName(QByteArray(bytes, size));
+    }
+    return QString::fromLatin1(bytes, size);
+}
+
+QString decodePath(const QByteArray& bytes) { return decodePath(bytes.constData(), bytes.size()); }
+
+// Deletes a folder with everything inside. Links are removed, never followed; other disks mounted
+// inside are left alone. Folders are emptied by a few threads at once.
+class TreeRemover {
+public:
+    // Empty on success, otherwise what could not be deleted and why.
+    QString remove(const QByteArray& root)
+    {
+        m_dirs.push_back(root);
+        std::vector<std::thread> pool;
+        for (int i = 0; i < 4; ++i)   // more threads only wait for each other (measured)
+            pool.emplace_back([this] { work(); });
+        for (std::thread& t : pool)
+            t.join();
+        // Every folder was listed after its parent: from the end, children always go first.
+        for (auto it = m_dirs.rbegin(); it != m_dirs.rend() && m_error.isEmpty(); ++it) {
+            if (::rmdir(it->constData()) != 0)
+                fail(*it, errno);
+        }
+        return m_error;
+    }
+
+private:
+    void fail(const QByteArray& path, int err)
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_error.isEmpty())
+            m_error = decodePath(path) + QStringLiteral(": ") + qt_error_string(err);
+    }
+
+    void work()
+    {
+        std::vector<char> buf(128 * 1024);
+        for (;;) {
+            QByteArray dir;
+            {
+                std::unique_lock lock(m_mutex);
+                m_wake.wait(lock, [this] { return m_next < m_dirs.size() || m_busy == 0; });
+                if (m_next >= m_dirs.size())
+                    return;
+                dir = m_dirs[m_next++];
+                ++m_busy;
+            }
+            std::vector<QByteArray> subdirs;
+            const int fd = ::open(dir.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) {
+                fail(dir, errno);
+            } else {
+                // Names first, deleting after: a folder must not change while it is being read.
+                std::vector<QByteArray> files;
+                const bool read = readBulk(fd, buf, BulkSize::Logical, false, [&](const BulkEntry& e) {
+                    if (e.type != VDIR)
+                        files.emplace_back(e.name);
+                    else if (!e.mountPoint)
+                        subdirs.push_back(dir + '/' + e.name);
+                });
+                if (!read)
+                    fail(dir, errno);
+                for (const QByteArray& name : files) {
+                    if (::unlinkat(fd, name.constData(), 0) != 0 && errno != ENOENT)
+                        fail(dir + '/' + name, errno);
+                }
+                ::close(fd);
+            }
+            std::lock_guard lock(m_mutex);
+            m_dirs.insert(m_dirs.end(), subdirs.begin(), subdirs.end());
+            --m_busy;
+            m_wake.notify_all();
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    std::vector<QByteArray> m_dirs;   // found so far, parents before children
+    size_t m_next = 0;
+    int m_busy = 0;
+    QString m_error;
+};
+
+} // namespace
+#endif
+
 QString LocalBackend::title() const
 {
     return Platform::localName();
@@ -286,6 +470,43 @@ QList<Entry> LocalBackend::list(const QString& dir)
         }
         return drives;
     }
+#endif
+#ifdef Q_OS_MACOS
+    const int fd = ::open(QFile::encodeName(dir).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        throw FsError(errno == ENOENT || errno == ENOTDIR ? QStringLiteral("Папка не найдена: %1").arg(dir)
+                                                          : QStringLiteral("Нет доступа к папке %1").arg(dir));
+    }
+    QList<Entry> bulk;
+    std::vector<char> buf(256 * 1024);
+    const bool complete = readBulk(fd, buf, BulkSize::Logical, true, [&](const BulkEntry& b) {
+        Entry e;
+        e.name = decodePath(b.name, qsizetype(std::strlen(b.name)));
+        e.hidden = b.flags & UF_HIDDEN;   // names with a dot are told apart by the list itself
+        e.isDir = b.type == VDIR;
+        timespec modified = b.modified;
+        off_t size = b.size;
+        bool known = true;
+        // what the link leads to, what is mounted there; /Users and the like lead to the Data volume
+        if (b.type == VLNK || b.mountPoint || (b.flags & SF_FIRMLINK)) {
+            struct stat st {};
+            known = ::fstatat(fd, b.name, &st, 0) == 0;
+            e.isDir = known && S_ISDIR(st.st_mode);
+            e.leadsAway = true;
+            modified = st.st_mtimespec;
+            size = known ? st.st_size : 0;
+        }
+        e.size = e.isDir ? -1 : size;
+        if (known)
+            e.mtimeMs = qint64(modified.tv_sec) * 1000 + modified.tv_nsec / 1000000;
+        if (known)
+            e.mtime = QDateTime::fromMSecsSinceEpoch(e.mtimeMs);
+        bulk.append(std::move(e));
+    });
+    ::close(fd);
+    if (complete)
+        return bulk;
+    // A file system that cannot list this way: one item at a time below.
 #endif
     const QFileInfo dirInfo(dir);
     if (!dirInfo.exists() || !dirInfo.isDir())
@@ -330,6 +551,14 @@ void LocalBackend::removeDir(const QString& path)
 void LocalBackend::removeRecursive(const QString& path)
 {
     const QFileInfo fi(path);
+#ifdef Q_OS_MACOS
+    if (fi.isDir() && !fi.isSymLink()) {
+        const QString error = TreeRemover().remove(QFile::encodeName(path));
+        if (!error.isEmpty())
+            throw FsError(QStringLiteral("Не удалось удалить %1").arg(error));
+        return;
+    }
+#endif
     const bool ok = (fi.isDir() && !fi.isSymLink()) ? QDir(path).removeRecursively() : QFile::remove(path);
     if (!ok)
         throw FsError(QStringLiteral("Не удалось удалить %1").arg(path));
@@ -341,6 +570,39 @@ void LocalBackend::moveToTrash(const QString& path)
     if (!QFile::moveToTrash(path, &inTrash))
         throw FsError(QStringLiteral("Не удалось переместить в Корзину: %1").arg(path));
     Trash::remember(path, inTrash);   // for "Восстановить" in the Trash window
+}
+
+bool LocalBackend::sameDisk(const QString& a, const QString& b)
+{
+#ifdef Q_OS_MACOS
+    struct stat x {}, y {};
+    return ::stat(QFile::encodeName(a).constData(), &x) == 0 && ::stat(QFile::encodeName(b).constData(), &y) == 0
+        && x.st_dev == y.st_dev;
+#else
+    Q_UNUSED(a)
+    Q_UNUSED(b)
+    return false;
+#endif
+}
+
+bool LocalBackend::cloneFolder(const QString& from, const QString& to)
+{
+#ifdef Q_OS_MACOS
+    const QByteArray t = QFile::encodeName(to);
+    struct stat a {}, b {};
+    // Another disk is told apart first: there a failed attempt would only cost time.
+    if (::lstat(t.constData(), &b) == 0 || ::stat(QFile::encodeName(from).constData(), &a) != 0
+        || ::stat(QFile::encodeName(parentPath(to)).constData(), &b) != 0 || a.st_dev != b.st_dev)
+        return false;
+    if (::clonefile(QFile::encodeName(from).constData(), t.constData(), CLONE_NOFOLLOW) == 0)
+        return true;
+    if (::lstat(t.constData(), &b) == 0)   // stopped half way: the usual copy starts clean
+        TreeRemover().remove(t);
+#else
+    Q_UNUSED(from)
+    Q_UNUSED(to)
+#endif
+    return false;
 }
 
 QString LocalBackend::unavailableReason(const QString& dir)
@@ -401,6 +663,7 @@ QByteArray LocalBackend::read(const QString& path, qint64 maxBytes)
     return f.read(maxBytes);
 }
 
+#ifndef Q_OS_MACOS
 qint64 LocalBackend::dirSize(const QString& path, const std::atomic_bool* cancel)
 {
     qint64 total = 0;
@@ -415,6 +678,7 @@ qint64 LocalBackend::dirSize(const QString& path, const std::atomic_bool* cancel
     }
     return total;
 }
+#endif
 
 QString LocalBackend::mediaUrl(const QString& path) const
 {
@@ -470,6 +734,7 @@ struct ScanContext {
     const std::atomic_bool* cancel = nullptr;
     const ScanProgress* progress = nullptr;
     QList<QByteArray> skipped;
+    BulkSize sizes = BulkSize::OnDisk;
     std::mutex mutex;
     std::condition_variable wake;
     std::vector<QByteArray> queue;     // folders waiting for a free worker
@@ -493,77 +758,13 @@ struct OwnSize {
     qint64 bytes;   // files directly inside, on disk
 };
 
-// Bytes on disk of the files directly in an open folder, and the names of its subfolders.
-// Mount points are left out: other disks (Xcode's simulator runtimes under /private/var/run, disk
-// images, devices) are not space on this one. The Data volume is reached through firmlinks, which
-// are not mount points, so it is still counted.
-qint64 readEntries(int fd, std::vector<char>& buf, qint64* files, std::vector<QByteArray>* subdirs)
-{
-    attrlist al{};
-    al.bitmapcount = ATTR_BIT_MAP_COUNT;
-    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE;
-    al.dirattr = ATTR_DIR_MOUNTSTATUS;
-    al.fileattr = ATTR_FILE_ALLOCSIZE;   // space on disk: sparse files (VM disks) count as they really are
-
-    qint64 sum = 0;
-    int count;
-    while ((count = getattrlistbulk(fd, &al, buf.data(), buf.size(), 0)) > 0) {
-        const char* entry = buf.data();
-        for (int i = 0; i < count; ++i) {
-            const char* field = entry;
-            uint32_t length;
-            std::memcpy(&length, field, sizeof(length));
-            field += sizeof(uint32_t);
-            attribute_set_t returned;
-            std::memcpy(&returned, field, sizeof(returned));
-            field += sizeof(attribute_set_t);
-            uint32_t error = 0;
-            if (returned.commonattr & ATTR_CMN_ERROR) {
-                std::memcpy(&error, field, sizeof(error));
-                field += sizeof(uint32_t);
-            }
-            const char* name = nullptr;
-            if (returned.commonattr & ATTR_CMN_NAME) {
-                attrreference_t ref;
-                std::memcpy(&ref, field, sizeof(ref));
-                name = field + ref.attr_dataoffset;
-                field += sizeof(attrreference_t);
-            }
-            fsobj_type_t type = VNON;
-            if (returned.commonattr & ATTR_CMN_OBJTYPE) {
-                std::memcpy(&type, field, sizeof(type));
-                field += sizeof(fsobj_type_t);
-            }
-            uint32_t mountStatus = 0;
-            if (returned.dirattr & ATTR_DIR_MOUNTSTATUS) {
-                std::memcpy(&mountStatus, field, sizeof(mountStatus));
-                field += sizeof(uint32_t);
-            }
-            if (!error && name) {
-                if (type == VREG) {
-                    if (returned.fileattr & ATTR_FILE_ALLOCSIZE) {
-                        off_t size;
-                        std::memcpy(&size, field, sizeof(size));
-                        sum += size;
-                    }
-                    ++*files;
-                } else if (type == VDIR && !(mountStatus & DIR_MNTSTATUS_MNTPOINT)) {
-                    subdirs->emplace_back(name);
-                }
-            }
-            entry += length;
-        }
-    }
-    return sum;
-}
-
 // Reads one open folder, then walks its subfolders depth-first through openat() (no path lookups).
 // While another worker is idle, subfolders go to the shared queue instead.
 void walk(int fd, const QByteArray& path, ScanContext& c, std::vector<OwnSize>& out, std::vector<char>& buf)
 {
     qint64 files = 0;
     std::vector<QByteArray> subdirs;
-    const qint64 sum = readEntries(fd, buf, &files, &subdirs);
+    const qint64 sum = readEntries(fd, buf, &files, &subdirs, c.sizes);
     out.push_back({path, sum});
     const qint64 before = c.files.fetch_add(files);
     if (c.progress && *c.progress && ((before + files) >> 14) != (before >> 14))
@@ -591,25 +792,20 @@ void walk(int fd, const QByteArray& path, ScanContext& c, std::vector<OwnSize>& 
     }
 }
 
-// Paths come back NFC like the rest of Qt; plain ASCII (most of them) skips the normalisation.
-QString decodePath(const QByteArray& bytes)
-{
-    for (char ch : bytes) {
-        if (static_cast<unsigned char>(ch) >= 0x80)
-            return QFile::decodeName(bytes);
-    }
-    return QString::fromLatin1(bytes);
-}
-
 // Walks the given folders with a few parallel readers. Returns each folder's own size (files
-// directly inside, on disk); adding them up is left to the caller.
-SizeMap walkOwn(const QStringList& roots, const std::atomic_bool* cancel, const ScanProgress& progress)
+// directly inside, on disk); adding them up is left to the caller. With `total` only the sum of
+// everything is wanted: file lengths like in the list, no folder left out.
+SizeMap walkOwn(const QStringList& roots, const std::atomic_bool* cancel, const ScanProgress& progress,
+                qint64* total = nullptr)
 {
     ScanContext c;
     c.cancel = cancel;
     c.progress = &progress;
-    for (const QString& s : LocalBackend::skippedPrefixes())
-        c.skipped << QFile::encodeName(s);
+    if (total)
+        c.sizes = BulkSize::Logical;
+    else
+        for (const QString& s : LocalBackend::skippedPrefixes())
+            c.skipped << QFile::encodeName(s);
     QHash<QByteArray, QString> rootNames;   // the start folders keep exactly the names they were given
     for (const QString& r : roots) {
         const QByteArray bytes = QFile::encodeName(r);
@@ -618,8 +814,8 @@ SizeMap walkOwn(const QStringList& roots, const std::atomic_bool* cancel, const 
     }
 
     // The disk and the kernel saturate at a handful of parallel readers; more threads only queue up
-    // (measured on the whole Mac: 1 thread 56 s, 4-6 threads 19 s, 20 threads 24 s, 64 threads 27 s).
-    int workers = qBound(4, int(std::thread::hardware_concurrency()) / 2 + 1, 8);
+    // (whole Mac, M5 with 10 cores: 4 threads 7.5 s, 6 threads 5.2 s, 8 threads 4.6 s, 14 threads 5.0 s).
+    int workers = qBound(4, int(std::thread::hardware_concurrency()) - 2, 8);
     if (const int forced = qEnvironmentVariableIntValue("FOLIX_SCAN_THREADS"); forced > 0)
         workers = forced;   // for speed experiments
     QElapsedTimer phase;
@@ -630,6 +826,8 @@ SizeMap walkOwn(const QStringList& roots, const std::atomic_bool* cancel, const 
         std::vector<char> buf(256 * 1024);
         // Names become Qt strings here, in parallel, once this worker has nothing left to read.
         auto finish = [&] {
+            if (total)
+                return;
             auto& out = decoded[size_t(index)];
             out.reserve(results[size_t(index)].size());
             for (const OwnSize& o : results[size_t(index)])
@@ -677,10 +875,18 @@ SizeMap walkOwn(const QStringList& roots, const std::atomic_bool* cancel, const 
     const qint64 walkMs = phase.restart();
 
     SizeMap own;
-    size_t total = 0;
+    if (total) {
+        *total = 0;
+        for (const auto& r : results) {
+            for (const OwnSize& o : r)
+                *total += o.bytes;
+        }
+        return own;
+    }
+    size_t folders = 0;
     for (const auto& d : decoded)
-        total += d.size();
-    own.reserve(qsizetype(total));
+        folders += d.size();
+    own.reserve(qsizetype(folders));
     for (const auto& d : decoded) {
         for (const auto& [key, bytes] : d)
             own[key] += bytes;
@@ -812,6 +1018,12 @@ SizeMap LocalBackend::scanTree(const QString& root, const std::atomic_bool* canc
     return aggregateSizes(root, walkOwn({root}, cancel, progress));
 }
 
+qint64 LocalBackend::dirSize(const QString& path, const std::atomic_bool* cancel)
+{
+    qint64 total = 0;
+    walkOwn({path}, cancel, nullptr, &total);
+    return total;
+}
 
 void LocalBackend::readFolder(const QString& dir, qint64* ownBytes, QStringList* subfolders)
 {

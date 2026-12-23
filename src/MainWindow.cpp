@@ -63,6 +63,7 @@
 #include <QTimer>
 #include <QTreeView>
 #include <QVBoxLayout>
+#include <QtConcurrent>
 
 #include "../third_party/Packix/core/Archiver.h"
 #include "../third_party/Packix/dialogs/Actions.h"
@@ -311,7 +312,7 @@ MainWindow::MainWindow()
     buildMenus();
     restoreState();
     startLocalServer();
-    AutoOpen::syncOnStartup();
+    (void)QtConcurrent::run([] { AutoOpen::syncOnStartup(); });   // asks launchctl: not while the window opens
 
     // The status bar only appears while it has something to say.
     statusBar()->hide();
@@ -337,6 +338,7 @@ MainWindow::MainWindow()
     // Start the adb server early so the phone shows up in the device list right away.
     if (!Tools::adb().isEmpty())
         QProcess::startDetached(Tools::adb(), {QStringLiteral("start-server")});
+    Devices::instance().lookForPhones();
 }
 
 void MainWindow::buildMenus()

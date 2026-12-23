@@ -34,4 +34,8 @@ public:
 #endif
 
     void moveToTrash(const QString& path);
+    // Copies a folder with everything inside in one step, sharing the data blocks. Only on one APFS
+    // disk and only to a name that is still free; false means nothing was done, copy file by file.
+    static bool cloneFolder(const QString& from, const QString& to);
+    static bool sameDisk(const QString& a, const QString& b);
 };

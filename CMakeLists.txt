@@ -37,7 +37,7 @@ set(FOLIX_SOURCES
     src/Preview.cpp src/Preview.h
     src/Viewer.cpp src/Viewer.h
     src/ConnectionDialog.cpp src/ConnectionDialog.h
-    src/FilePanel.cpp src/FilePanel.h
+    src/FilePanel.cpp src/RowDelegate.cpp src/FilePanel.h
     src/MainWindow.cpp src/MainWindow.h
     src/SecureStore.h
     src/SizeIndex.cpp src/SizeIndex.h
@@ -127,10 +127,9 @@ target_link_libraries(tst_archive PRIVATE packix_ui Qt6::Network)
 add_executable(bench_scan EXCLUDE_FROM_ALL tests/bench_scan.cpp src/LocalBackend.cpp src/Trash.cpp src/Backend.cpp src/Platform.cpp)
 target_include_directories(bench_scan PRIVATE src)
 target_link_libraries(bench_scan PRIVATE Qt6::Core)
-add_executable(tst_catchup EXCLUDE_FROM_ALL tests/tst_catchup.cpp src/SizeIndex.cpp src/SizeIndex.h src/SecureStore.cpp
+add_executable(tst_catchup EXCLUDE_FROM_ALL tests/tst_catchup.cpp src/SizeIndex.cpp src/SizeIndex.h tests/SecureStore_plain.cpp
     src/LocalBackend.cpp src/Trash.cpp src/Backend.cpp src/Platform.cpp src/Log.cpp)
 target_include_directories(tst_catchup PRIVATE src)
-target_compile_definitions(tst_catchup PRIVATE FOLIX_KEYCHAIN_SERVICE="FolixTest")
 target_link_libraries(tst_catchup PRIVATE Qt6::Core Qt6::Concurrent "-framework Security" "-framework CoreFoundation" "-framework CoreServices")
 
 # Copy speed check (not part of the app): cmake --build build --target bench_copy && build/bench_copy <from> <to>
@@ -140,6 +139,27 @@ add_executable(bench_copy EXCLUDE_FROM_ALL tests/bench_copy.cpp
 target_include_directories(bench_copy PRIVATE src)
 target_compile_definitions(bench_copy PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
 target_link_libraries(bench_copy PRIVATE packix_ui Qt6::Network)
+
+# Interface speed check (not part of the app): cmake --build build --target bench_ui && build/bench_ui <big folder> <tree>
+if(APPLE)
+    set(BENCH_UI_SOURCES ${FOLIX_SOURCES})
+    list(FILTER BENCH_UI_SOURCES EXCLUDE REGEX "main.cpp|folix.qrc")
+    foreach(bench bench_ui bench_index)
+        add_executable(${bench} EXCLUDE_FROM_ALL tests/${bench}.cpp ${BENCH_UI_SOURCES} tests/SecureStore_plain.cpp resources/folix.qrc)
+        target_include_directories(${bench} PRIVATE src)
+        target_compile_definitions(${bench} PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
+        target_link_libraries(${bench} PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Multimedia Qt6::MultimediaWidgets
+            CURL::libcurl packix_ui "-framework Security" "-framework CoreFoundation" "-framework CoreServices" "-framework IOKit")
+    endforeach()
+endif()
+
+# Fast file system code against Qt's own (not part of the app): cmake --build build --target tst_fastfs && build/tst_fastfs
+add_executable(tst_fastfs EXCLUDE_FROM_ALL tests/tst_fastfs.cpp
+    src/ArchiveBackend.cpp src/Archives.cpp src/Backend.cpp src/LocalBackend.cpp src/Trash.cpp src/Platform.cpp
+    src/Operations.cpp src/JobDialog.cpp src/Tools.cpp src/Log.cpp)
+target_include_directories(tst_fastfs PRIVATE src)
+target_compile_definitions(tst_fastfs PRIVATE FOLIX_VERSION="${PROJECT_VERSION}")
+target_link_libraries(tst_fastfs PRIVATE packix_ui Qt6::Network)
 
 # Disk wear readout (not part of the app): cmake --build build --target tst_diskhealth && build/tst_diskhealth
 add_executable(tst_diskhealth EXCLUDE_FROM_ALL tests/tst_diskhealth.cpp src/DiskHealthReader.cpp)

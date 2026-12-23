@@ -60,6 +60,10 @@ QString baseName(const QString& path)
 
 void groupSplitParts(QList<Entry>& entries)
 {
+    if (std::none_of(entries.cbegin(), entries.cend(), [](const Entry& e) {
+            return e.name.size() > 6 && QStringView(e.name).sliced(e.name.size() - 6).startsWith(QLatin1String(".666"));
+        }))
+        return;   // almost every folder
     static const QRegularExpression re(QStringLiteral("^(.+)\\.666\\d\\d$"));
     QHash<QString, int> groups;
     QList<Entry> out;
@@ -121,19 +125,28 @@ void Backend::removeRecursive(const QString& path)
 
 SizeMap aggregateSizes(const QString& root, const SizeMap& own)
 {
-    // Deepest folders first, so every folder already holds its children's totals when it is added up.
-    std::vector<std::pair<int, QString>> dirs;
-    dirs.reserve(size_t(own.size()));
-    for (auto it = own.cbegin(); it != own.cend(); ++it)
-        dirs.emplace_back(it.key() == QLatin1String("/") ? 0 : int(it.key().count(QLatin1Char('/'))), it.key());
-    std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    // Longest paths first (a path is always longer than its parent's), so every folder already holds
+    // its children's totals when it is added up.
     SizeMap total = own;
-    for (const auto& [depth, d] : dirs) {
-        if (d == root)
-            continue;
-        const auto it = total.find(parentPath(d));
-        if (it != total.end())
-            *it += total.value(d);
+    std::vector<std::vector<SizeMap::iterator>> byLength;
+    total.detach();   // no insertions below: the iterators stay valid
+    for (auto it = total.begin(); it != total.end(); ++it) {
+        const size_t length = size_t(it.key().size());
+        if (length >= byLength.size())
+            byLength.resize(length + 1);
+        byLength[length].push_back(it);
+    }
+    for (size_t length = byLength.size(); length-- > 0;) {
+        for (const SizeMap::iterator& d : byLength[length]) {
+            if (d.key() == root)
+                continue;
+            const QString parent = parentPath(d.key());
+            if (parent.size() >= d.key().size())
+                continue;   // the top itself
+            const auto it = total.find(parent);
+            if (it != total.end())
+                *it += *d;
+        }
     }
     return total;
 }

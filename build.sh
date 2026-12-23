@@ -14,7 +14,10 @@ cp -R build/Folix.app dist/
 rm -rf dist/Folix.app/Contents/PlugIns/iconengines
 
 # Hardened runtime: macOS refuses DYLD_* injection, so other programs cant borrow Folix permissions
-codesign --force --deep --options runtime --entitlements Folix.entitlements --sign - dist/Folix.app
+# The same local certificate every time (made by Snifix's build.sh): the Keychain and "Full Disk Access" then
+# recognise Folix after each update. Ad-hoc signing (a new identity per build) asked for the password every time.
+IDENTITY=$(security find-identity -p codesigning 2>/dev/null | awk 'index($0, "\"Snifix Local Signing\"") { print $2; exit }')
+codesign --force --deep --options runtime --entitlements Folix.entitlements --sign "${IDENTITY:--}" dist/Folix.app
 rm -rf /Applications/Folix.app
 cp -R dist/Folix.app /Applications/
 xattr -dr com.apple.quarantine /Applications/Folix.app 2>/dev/null || true

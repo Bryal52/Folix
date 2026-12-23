@@ -9,6 +9,7 @@ public:
         QString serial;
         QString model;
         QString state;   // "device", "unauthorized", "offline", ...
+        bool operator==(const Device&) const = default;
     };
     static QList<Device> devices();
 

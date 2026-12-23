@@ -7,8 +7,16 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <cstdio>
+
+// The same disk as a device: nobody but Folix reports changes there.
+struct Device : LocalBackend {
+    QString id() const override { return QStringLiteral("test-device"); }
+    DeviceKind kind() const override { return DeviceKind::Android; }
+    bool isLocal() const override { return false; }
+};
 
 static int fails = 0;
 #define CHECK(c, msg) do { if (c) std::printf("ok   %s\n", msg); else { std::printf("FAIL %s\n", msg); ++fails; } } while (0)
@@ -21,11 +29,11 @@ static void write(const QString& path, int kb)
     f.write(QByteArray(kb * 1024, 'x'));
 }
 
-static bool waitFinished(const QString& root, int ms)
+static bool waitFinished(const QString& root, int ms, const QString& id = "local")
 {
     bool done = false;
     auto c = QObject::connect(&SizeIndex::instance(), &SizeIndex::finished, [&] {
-        if (!SizeIndex::instance().scanning("local", root)) done = true;
+        if (!SizeIndex::instance().scanning(id, root)) done = true;
     });
     QElapsedTimer t;
     t.start();
@@ -96,6 +104,88 @@ int main(int argc, char** argv)
     CHECK(same, "every folder matches a fresh full scan");
     CHECK(idx.size("local", root + "/gone") == -1, "removed folder is gone from the index");
     CHECK(idx.size("local", root) != before, "total changed");
+    // Live updates: random changes, first noticed by the system, then reported by Folix itself.
+    QTemporaryDir liveTmp(QDir::homePath() + "/.folix-live-XXXXXX");
+    const QString live = liveTmp.path();
+    QRandomGenerator rnd(argc > 1 ? QByteArray(argv[1]).toUInt() : 2026);
+    QStringList folders{live};
+    for (int i = 0; i < 300; ++i) {
+        folders << folders[rnd.bounded(folders.size())] + QStringLiteral("/d%1").arg(i);
+        write(folders.last() + "/f", rnd.bounded(1, 40));
+    }
+    QString id = "local";
+    BackendPtr where = local;
+    auto matches = [&] {
+        const SizeMap disk = local->scanTree(live, nullptr, nullptr);
+        int wrong = 0;
+        for (auto it = disk.cbegin(); it != disk.cend(); ++it)
+            wrong += idx.size(id, it.key()) != it.value();
+        for (const QString& f : std::as_const(folders))
+            wrong += !disk.contains(f) && idx.size(id, f) != -1;
+        return wrong;
+    };
+    auto settle = [&](int ms) {
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < ms && (t.elapsed() < 200 || matches() > 0))
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        return matches();
+    };
+    idx.ensure(local, live, true);
+    CHECK(waitFinished(live, 30000) && matches() == 0, "live: first scan");
+    for (int round = 0; round < 24; ++round) {
+        const bool own = round >= 8;   // from here on without the system's messages
+        if (round == 8) {
+            where = std::make_shared<Device>();
+            id = where->id();
+            idx.ensure(where, live, true);
+            CHECK(waitFinished(live, 30000, id) && matches() == 0, "live: device scan");
+        }
+        QStringList touched;
+        for (int k = 0; k < 6; ++k) {
+            const QString dir = folders[rnd.bounded(folders.size())];
+            if (!QFileInfo(dir).isDir())
+                continue;
+            QStringList made;   // new folders are named, as after copying
+            switch (rnd.bounded(4)) {
+            case 0:
+                write(dir + QStringLiteral("/n%1").arg(rnd.bounded(5)), rnd.bounded(1, 200));
+                touched << dir;
+                break;
+            case 1:
+                if (dir != live) {
+                    QDir(dir).removeRecursively();
+                    touched << QFileInfo(dir).path();
+                }
+                break;
+            case 2: {
+                const QString fresh = dir + QStringLiteral("/new%1-%2").arg(round).arg(k);
+                write(fresh + "/in/deep", rnd.bounded(1, 90));
+                folders << fresh << fresh + "/in";
+                made << QFileInfo(fresh).fileName();
+                touched << dir;
+                break;
+            }
+            case 3: {
+                const QString to = QFileInfo(dir).path() + QStringLiteral("/moved%1-%2").arg(round).arg(k);
+                if (dir != live && QDir().rename(dir, to)) {
+                    if (own)
+                        idx.rename(id, dir, to);
+                    folders << to;
+                    touched << QFileInfo(dir).path();
+                }
+                break;
+            }
+            }
+            if (own && !touched.isEmpty())   // reported after every step, as the window does
+                idx.refresh(where, touched.takeLast(), made);
+        }
+        const int wrong = settle(8000);
+        if (wrong)
+            std::printf("     round %d: %d folders wrong\n", round, wrong);
+        CHECK(wrong == 0, own ? "live: own changes" : "live: noticed changes");
+    }
+    idx.shutdown();
     std::printf("%s\n", fails ? "SOME TESTS FAILED" : "ALL PASSED");
     return fails;
 }

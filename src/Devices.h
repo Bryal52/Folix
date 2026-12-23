@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AdbBackend.h"
 #include "Backend.h"
 #include "FtpBackend.h"
 
@@ -24,7 +25,9 @@ class Devices : public QObject {
 public:
     static Devices& instance();
 
+    // What is known right now; phones come from the last lookForPhones().
     QList<DeviceChoice> choices();
+    void lookForPhones();   // asks adb in the background, then phonesChanged() if something is different
     BackendPtr backend(const QString& key);
     // Backends that are not devices (an open archive) are registered by whoever opens them.
     void registerBackend(const QString& key, const BackendPtr& b) { m_remote.insert(key, b); }
@@ -41,6 +44,7 @@ public:
 
 signals:
     void profilesChanged();
+    void phonesChanged();
 
 private:
     Devices();
@@ -50,5 +54,7 @@ private:
     std::shared_ptr<LocalBackend> m_local;
     QHash<QString, BackendPtr> m_remote;
     QHash<QString, QString> m_adbModels;
+    QList<AdbBackend::Device> m_phones;
+    bool m_lookingForPhones = false;
     QList<FtpProfile> m_profiles;
 };

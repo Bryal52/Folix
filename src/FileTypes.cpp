@@ -112,6 +112,15 @@ QString extensionOf(const QString& name)
 
 bool isGameFolderName(const QString& name)
 {
+    // Every such name has five digits in a row; most names do not.
+    int run = 0;
+    for (const QChar c : name) {
+        run = c >= QLatin1Char('0') && c <= QLatin1Char('9') ? run + 1 : 0;
+        if (run == 5)
+            break;
+    }
+    if (run < 5 && !name.startsWith(QLatin1String("0100")))
+        return false;
     // PS3 / Vita title IDs (BLES12345, PCSE00000), also "Game Name [BLUS12345]"; Switch title IDs.
     static const QRegularExpression ps(QStringLiteral("(^|[^A-Z])[A-Z]{4}-?\\d{5}([^0-9]|$)"));
     static const QRegularExpression sw(QStringLiteral("^0100[0-9A-Fa-f]{12}$"));

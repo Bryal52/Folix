@@ -27,6 +27,10 @@ struct PlanItem {
     qint64 size = 0;
     QStringList mergeParts; // split file merged into one file on the Mac
     QList<qint64> mergeSizes;
+    // Folders: everything inside follows right after them in the plan.
+    qsizetype inside = 0;   // how many of the next items lie inside
+    qint64 insideSize = 0;
+    bool plain = true;      // no links, other disks or split files: may be copied as a whole
 };
 
 struct TopLevel {
@@ -49,8 +53,18 @@ void planEntry(JobState& st, Backend& src, bool dstLocal, const QString& srcPath
         st.setCurrent(QStringLiteral("Подсчёт: ") + srcPath);
         QList<Entry> kids = src.list(srcPath);
         groupSplitParts(kids);
-        for (const Entry& k : std::as_const(kids))
+        const qsizetype self = plan.size() - 1;
+        qint64 insideSize = 0;
+        bool plain = !e.leadsAway;
+        for (const Entry& k : std::as_const(kids)) {
+            const qsizetype at = plan.size();
             planEntry(st, src, dstLocal, joinPath(srcPath, k.name), joinPath(dstPath, k.name), k, plan);
+            insideSize += k.isDir ? plan[at].insideSize : qMax<qint64>(0, k.size);
+            plain = plain && !k.leadsAway && k.parts.isEmpty() && (!k.isDir || plan[at].plain);
+        }
+        plan[self].inside = plan.size() - self - 1;
+        plan[self].insideSize = insideSize;
+        plan[self].plain = plain;
         return;
     }
     if (e.parts.isEmpty()) {
@@ -139,12 +153,15 @@ void removeEntry(Backend& b, const QString& dir, const Entry& e)
 // at once (each one costs more in opening and closing than in data), then the big files one by one
 // (one big file already keeps both disks busy; several would only make them seek).
 constexpr qint64 kSmallFile = 8LL << 20;
+// On one APFS disk a whole folder is cloned at once. That step cannot be cancelled, so folders
+// with more items than this (about half a second) are entered and cloned piece by piece.
+constexpr qsizetype kCloneAtOnce = 30000;
 
-int copyThreads()
+int copyThreads(bool oneDisk)
 {
     bool ok = false;
     const int env = qEnvironmentVariableIntValue("FOLIX_COPY_THREADS", &ok);
-    return ok && env > 0 ? env : 8;
+    return ok && env > 0 ? env : oneDisk ? 4 : 8;   // clones on one disk wait for each other
 }
 
 void copyLocal(JobState& st, Backend& src, Backend& dst, const TransferRequest& r, const QList<TopLevel>& tops,
@@ -155,10 +172,21 @@ void copyLocal(JobState& st, Backend& src, Backend& dst, const TransferRequest& 
         const PlanItem* item;
     };
     std::vector<Job> small, big;
+    std::atomic<qint64> done{0};
     for (int i = 0; i < tops.size(); ++i) {
-        for (const PlanItem& it : tops[i].plan) {
+        const QList<PlanItem>& plan = tops[i].plan;
+        for (qsizetype k = 0; k < plan.size(); ++k) {
+            const PlanItem& it = plan[k];
             if (st.cancel)
                 throw Cancelled();
+            if (it.isDir && it.plain && it.inside <= kCloneAtOnce) {
+                st.setCurrent(it.src);
+                if (LocalBackend::cloneFolder(it.src, it.dst)) {
+                    k += it.inside;
+                    st.setProgress(done += it.insideSize, total);
+                    continue;
+                }
+            }
             if (it.isDir) {
                 try {
                     dst.mkdir(it.dst);
@@ -173,7 +201,6 @@ void copyLocal(JobState& st, Backend& src, Backend& dst, const TransferRequest& 
 
     std::vector<char> failed(tops.size(), 0);
     std::mutex failedMutex;
-    std::atomic<qint64> done{0};
     // A big file moves the bar while it is copied; small ones move it when each is done.
     auto copyOne = [&](const Job& j, bool showProgress) {
         const PlanItem& it = *j.item;
@@ -205,7 +232,7 @@ void copyLocal(JobState& st, Backend& src, Backend& dst, const TransferRequest& 
             st.cancel = true;
         }
     };
-    const int n = int(qMin<size_t>(copyThreads(), small.size()));
+    const int n = int(qMin<size_t>(copyThreads(LocalBackend::sameDisk(r.srcDir, r.dstDir)), small.size()));
     std::vector<std::thread> pool;
     for (int i = 1; i < n; ++i)
         pool.emplace_back(worker);

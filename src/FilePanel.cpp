@@ -7,6 +7,7 @@
 #include "FileModel.h"
 #include "FileTypes.h"
 #include "Log.h"
+#include "RowDelegate.h"
 #include "Platform.h"
 #include "Preview.h"
 
@@ -17,6 +18,7 @@
 #include <QUrl>
 #include <QTimer>
 #include <QDateTime>
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QCursor>
 #include <QDrag>
@@ -48,7 +50,7 @@ struct ListResult {
     bool ok = false;
     QString error;
     QString unavailable;   // the device itself is gone
-    QList<Entry> entries;
+    std::shared_ptr<FileItems> items;   // ready to show
 };
 
 } // namespace
@@ -241,6 +243,7 @@ FilePanel::FilePanel(QWidget* parent) : QWidget(parent)
     m_model = new FileModel(this);
     m_view = new PanelView(this);
     m_view->setModel(m_model);
+    m_view->setItemDelegate(new RowDelegate(m_view));
     m_view->setRootIsDecorated(false);
     m_view->setItemsExpandable(false);
     m_view->setUniformRowHeights(true);
@@ -359,7 +362,20 @@ FilePanel::FilePanel(QWidget* parent) : QWidget(parent)
         emit contextMenuRequested(this, m_view->viewport()->mapToGlobal(pos), onItem);
     });
 
-    connect(m_combo, &DeviceCombo::aboutToShowPopup, this, &FilePanel::refreshDevices);
+    // Phones are looked up in the background: usually done before the eye notices, and a phone
+    // that has just appeared (or gone) redraws the open list.
+    connect(m_combo, &DeviceCombo::aboutToShowPopup, this, [this] {
+        refreshDevices();
+        Devices::instance().lookForPhones();
+    });
+    connect(&Devices::instance(), &Devices::phonesChanged, this, [this] {
+        const bool open = m_combo->view()->isVisible();
+        if (open)
+            m_combo->hidePopup();
+        refreshDevices();
+        if (open)
+            m_combo->showPopup();
+    });
     connect(m_combo, &QComboBox::activated, this, &FilePanel::deviceChosen);
     connect(m_edit, &QToolButton::clicked, this, [this] { emit editConnectionRequested(this); });
     connect(m_refresh, &QToolButton::clicked, this, [this] { reload(); });
@@ -375,7 +391,7 @@ FilePanel::FilePanel(QWidget* parent) : QWidget(parent)
     connect(&SizeIndex::instance(), &SizeIndex::changed, this, [this](const QString& id) {
         if (!m_backend || m_backend->id() != id)
             return;
-        m_model->applyDirSizes(indexSizes(m_model->entries()));
+        m_model->applyDirSizes(indexSizes());
         updateStatus();
     });
     // A scan or catch-up has ended: show the folder again with everything it found.
@@ -407,7 +423,7 @@ void FilePanel::setLocation(const QString& key, const QString& dir, bool interac
     m_backend = b;
     m_dir.clear();
     m_free = -1;
-    m_model->setEntries({}, false);
+    m_model->clear();
     refreshDevices();
     applyTint();
     if (!b->isLocal() && b->kind() != DeviceKind::Archive)   // archive sizes come from its listing
@@ -425,7 +441,12 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
 
     const quint64 gen = ++m_gen;
     const BackendPtr b = m_backend;
-    m_status->setText(QStringLiteral("Загрузка…"));
+    // Most folders open at once; only a slow one says that it is loading.
+    m_loadingGen = gen;
+    QTimer::singleShot(150, this, [this, gen] {
+        if (m_loadingGen == gen)
+            m_status->setText(QStringLiteral("Загрузка…"));
+    });
 
     auto* watcher = new QFutureWatcher<ListResult>(this);
     connect(watcher, &QFutureWatcher<ListResult>::finished, this, [=, this] {
@@ -433,6 +454,7 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
         watcher->deleteLater();
         if (gen != m_gen)
             return;
+        m_loadingGen = 0;
         if (!r.ok && !r.unavailable.isEmpty()) {
             showUnavailable(dir, r.unavailable);
             return;
@@ -457,7 +479,6 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
             m_unavailable = false;
             m_stack->setCurrentWidget(m_view);
         }
-        QList<Entry> entries = r.entries;
         if (b->isLocal()) {
             const QString root = SizeIndex::localRootFor(dir);
             if (!root.isEmpty())
@@ -465,14 +486,15 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
         } else if (b->kind() != DeviceKind::Archive) {
             SizeIndex::instance().ensure(b);   // rescans if the data is older than a day
         }
-        const QHash<QString, qint64> sizes = indexSizes(entries);
-        for (Entry& e : entries) {
-            if (e.isDir && sizes.contains(e.name))
-                e.size = sizes.value(e.name);
+        for (FileItem& i : *r.items) {
+            if (i.entry.isDir) {
+                if (const qint64 size = indexSize(i.entry.name); size != -1)
+                    i.entry.size = size;
+            }
         }
         m_model->setLocalDir(b->isLocal() ? dir : QString());
         // ".." also at an archive's top level: it leads back to the folder with the archive.
-        m_model->setEntries(entries, dir != QLatin1String("/") || b->kind() == DeviceKind::Archive);
+        m_model->setItems(std::move(*r.items), dir != QLatin1String("/") || b->kind() == DeviceKind::Archive);
         if (m_model->rowCount() > 0) {
             int row = selectName.isEmpty() ? -1 : m_model->rowOfName(selectName);
             if (row < 0)
@@ -488,8 +510,9 @@ void FilePanel::navigate(const QString& dir, const QString& selectName, bool int
     watcher->setFuture(QtConcurrent::run([b, dir] {
         ListResult r;
         try {
-            r.entries = b->list(dir);
-            groupSplitParts(r.entries);
+            QList<Entry> entries = b->list(dir);
+            groupSplitParts(entries);
+            r.items = std::make_shared<FileItems>(FileModel::prepare(entries));
             r.ok = true;
         } catch (const FsError& e) {
             r.error = e.message();
@@ -506,7 +529,8 @@ void FilePanel::showUnavailable(const QString& dir, const QString& reason)
     m_unavailable = true;
     m_dir = dir;   // «Повторить» and the return of the device open it again
     m_path->setText(dir);
-    m_model->setEntries({}, false);
+    m_loadingGen = 0;
+    m_model->clear();
     m_offlineIcon->setPixmap(deviceIcon(m_backend->kind()).pixmap(64, 64, QIcon::Disabled));
     m_offlineText->setText(reason);
     m_stack->setCurrentWidget(m_offline);
@@ -710,17 +734,8 @@ void FilePanel::deviceChosen(int index)
 
 void FilePanel::updateStatus()
 {
-    int dirs = 0, files = 0;
-    qint64 filesSize = 0;
-    for (const Entry& e : m_model->entries()) {
-        if (e.isDir) {
-            ++dirs;
-        } else {
-            ++files;
-            filesSize += qMax<qint64>(0, e.size);
-        }
-    }
-    QString s = QStringLiteral("Папок: %1, файлов: %2 (%3)").arg(dirs).arg(files).arg(Tools::humanSize(filesSize));
+    const FileModel::Totals& all = m_model->totals();
+    QString s = QStringLiteral("Папок: %1, файлов: %2 (%3)").arg(all.dirs).arg(all.files).arg(Tools::humanSize(all.bytes));
 
     int selCount = 0;
     qint64 selSize = 0;
@@ -785,22 +800,25 @@ void FilePanel::calcSelectedSizes()
     calcSizes(dirs);
 }
 
-QHash<QString, qint64> FilePanel::indexSizes(const QList<Entry>& entries) const
+// Known size of a folder in the list, -2 while it is being counted, -1 if nobody knows.
+qint64 FilePanel::indexSize(const QString& name) const
+{
+    const SizeIndex& index = SizeIndex::instance();
+    const QString id = m_backend->id();
+    const qint64 s = index.size(id, joinPath(m_dir, name));
+    return s >= 0 ? s : index.scanning(id, m_dir) ? -2 : -1;
+}
+
+QHash<QString, qint64> FilePanel::indexSizes() const
 {
     QHash<QString, qint64> out;
     if (!m_backend)
         return out;
-    const SizeIndex& index = SizeIndex::instance();
-    const QString id = m_backend->id();
-    const bool scanning = index.scanning(id, m_dir);
-    for (const Entry& e : entries) {
-        if (!e.isDir)
-            continue;
-        const qint64 s = index.size(id, joinPath(m_dir, e.name));
-        if (s >= 0)
-            out.insert(e.name, s);
-        else if (scanning)
-            out.insert(e.name, -2);
+    for (const Entry& e : m_model->entries()) {
+        if (e.isDir) {
+            if (const qint64 s = indexSize(e.name); s != -1)
+                out.insert(e.name, s);
+        }
     }
     return out;
 }
