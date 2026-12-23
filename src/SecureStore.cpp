@@ -30,6 +30,35 @@ CFDictionaryRef makeDict(const void** keys, const void** values, CFIndex n)
     return CFDictionaryCreate(nullptr, keys, values, n, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
+// Whoever creates a Keychain item may read it without a question. Builds signed with the same Apple team
+// count as one program, so on the developer's Mac no update asks for a password (see build.sh).
+const CFStringRef kKeyName = CFSTR("folix-key-2");
+
+// Fills g_key if the item exists and may be read.
+OSStatus readKey(CFStringRef account)
+{
+    const void* qk[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
+    const void* qv[] = {kSecClassGenericPassword, CFSTR(FOLIX_KEYCHAIN_SERVICE), account, kCFBooleanTrue, kSecMatchLimitOne};
+    CFDictionaryRef query = makeDict(qk, qv, 5);
+    CFTypeRef result = nullptr;
+    const OSStatus status = SecItemCopyMatching(query, &result);
+    CFRelease(query);
+    if (status == errSecSuccess && result) {
+        auto data = static_cast<CFDataRef>(result);
+        g_key = QByteArray(reinterpret_cast<const char*>(CFDataGetBytePtr(data)), CFDataGetLength(data));
+        CFRelease(result);
+        if (g_key.size() != kKeySize)
+            g_key.clear();
+    }
+    return status;
+}
+
+QByteArray randomKey()
+{
+    QByteArray k(kKeySize, Qt::Uninitialized);
+    return SecRandomCopyBytes(kSecRandomDefault, kKeySize, k.data()) == errSecSuccess ? k : QByteArray();
+}
+
 QByteArray key()
 {
     QMutexLocker lock(&g_keyMutex);
@@ -37,32 +66,23 @@ QByteArray key()
         return g_key;
     g_keyTried = true;
 
-    const void* qk[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
-    const void* qv[] = {kSecClassGenericPassword, CFSTR(FOLIX_KEYCHAIN_SERVICE), CFSTR("size-cache-key"), kCFBooleanTrue,
-                        kSecMatchLimitOne};
-    CFDictionaryRef query = makeDict(qk, qv, 5);
-    CFTypeRef result = nullptr;
-    OSStatus status = SecItemCopyMatching(query, &result);
-    CFRelease(query);
-
-    if (status == errSecSuccess && result) {
-        auto data = static_cast<CFDataRef>(result);
-        g_key = QByteArray(reinterpret_cast<const char*>(CFDataGetBytePtr(data)), CFDataGetLength(data));
-        CFRelease(result);
-        if (g_key.size() != kKeySize)
-            g_key.clear();
-        return g_key;
-    }
+    OSStatus status = readKey(kKeyName);
     if (status != errSecItemNotFound)
-        return {};   // access denied: work without the cache
+        return g_key;   // found, or access denied: work without the cache
 
-    QByteArray fresh(kKeySize, Qt::Uninitialized);
-    if (SecRandomCopyBytes(kSecRandomDefault, kKeySize, fresh.data()) != errSecSuccess)
+    // Up to 1.4.0 the key had another name. macOS asks for a password before Folix may read that one, so
+    // it is read only if something irreplaceable depends on it; folder sizes are simply counted again.
+    const bool passwords = !QDir(SecureStore::directory()).entryList({QStringLiteral("ftp-*")}, QDir::Files).isEmpty();
+    if (passwords && readKey(CFSTR("size-cache-key")) != errSecItemNotFound && g_key.isEmpty())
+        return {};   // refused: ask again next time rather than lose the passwords
+
+    const QByteArray fresh = g_key.isEmpty() ? randomKey() : g_key;
+    g_key.clear();
+    if (fresh.isEmpty())
         return {};
     CFDataRef value = CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(fresh.constData()), fresh.size());
     const void* ak[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecAttrLabel, kSecValueData};
-    const void* av[] = {kSecClassGenericPassword, CFSTR(FOLIX_KEYCHAIN_SERVICE), CFSTR("size-cache-key"),
-                        CFSTR("Folix size cache key"), value};
+    const void* av[] = {kSecClassGenericPassword, CFSTR(FOLIX_KEYCHAIN_SERVICE), kKeyName, CFSTR("Folix key"), value};
     CFDictionaryRef attrs = makeDict(ak, av, 5);
     status = SecItemAdd(attrs, nullptr);
     CFRelease(attrs);

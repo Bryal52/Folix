@@ -14,13 +14,19 @@ cp -R build/Folix.app dist/
 rm -rf dist/Folix.app/Contents/PlugIns/iconengines
 
 # Hardened runtime: macOS refuses DYLD_* injection, so other programs cant borrow Folix permissions
-# The same local certificate every time (made by Snifix's build.sh): the Keychain and "Full Disk Access" then
-# recognise Folix after each update. Ad-hoc signing (a new identity per build) asked for the password every time.
+# A local certificate (made by Snifix's build.sh) for the copy that goes to GitHub: no personal data in it.
 IDENTITY=$(security find-identity -p codesigning 2>/dev/null | awk 'index($0, "\"Snifix Local Signing\"") { print $2; exit }')
-codesign --force --deep --options runtime --entitlements Folix.entitlements --sign "${IDENTITY:--}" dist/Folix.app
+# Only the program itself needs it: macOS checks libraries signed this way twice as long on the first launch.
+codesign --force --deep --options runtime --entitlements Folix.entitlements --sign - dist/Folix.app
+codesign --force --options runtime --entitlements Folix.entitlements --sign "${IDENTITY:--}" dist/Folix.app
 rm -rf /Applications/Folix.app
 cp -R dist/Folix.app /Applications/
 xattr -dr com.apple.quarantine /Applications/Folix.app 2>/dev/null || true
+# The copy on this Mac is signed with the developer's Apple certificate: the Keychain ties access to the Apple
+# team, so no new build asks for a password. Any other signature is tied to one build and asks after each.
+# The certificate holds the developer's name, so this copy must never be published.
+DEVELOPER=$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development/ { print $2; exit }')
+[ -z "$DEVELOPER" ] || codesign --force --options runtime --entitlements Folix.entitlements --sign "$DEVELOPER" /Applications/Folix.app
 echo "Installed /Applications/Folix.app"
 
 # Disk image for GitHub Releases: Folix.app plus a shortcut to Applications
